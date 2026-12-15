@@ -1,0 +1,21 @@
+# Node / Next.js
+node_modules/
+.next/
+out/
+.workspace_files/
+.workspace_data/
+.netlify/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+backend/storage/references/*.pdf
+backend/storage/citation_mappings.json
+backend/storage/hf_cache/
+backend/storage/embedding_cache/
+
+# OS / Misc
+.DS_Store
+*.log

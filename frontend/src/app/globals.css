@@ -1,0 +1,77 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Default Theme: Warm Ivory / Sage Paper (low glare, comfortable for long reading) */
+:root,
+[data-theme="warm-light"] {
+  color-scheme: light;
+  --bg-app: #f5f3ec;
+  --bg-panel: #ece9df;
+  --bg-surface: #faf8f3;
+  --bg-hover: #e2ded2;
+  --bg-active: #d9eae3;
+  --border-subtle: #d6d1c4;
+  --border-strong: #beb8a8;
+  --text-main: #2b302c;
+  --text-secondary: #585e5a;
+  --text-muted: #7b807b;
+  --accent-primary: #2a6f5b;
+  --accent-primary-hover: #215949;
+  --accent-cite: #a85d17;
+  --accent-cite-bg: #f6ead7;
+  --scrollbar-track: #ece9df;
+  --scrollbar-thumb: #c7c1b3;
+}
+
+/* Optional Soft Charcoal Dark Theme (muted Nord/One-Dark tones, zero harsh contrast) */
+[data-theme="soft-dark"] {
+  color-scheme: dark;
+  --bg-app: #1c1f24;
+  --bg-panel: #23272e;
+  --bg-surface: #21252b;
+  --bg-hover: #2c313a;
+  --bg-active: #2a3b37;
+  --border-subtle: #323842;
+  --border-strong: #434b57;
+  --text-main: #d7dae0;
+  --text-secondary: #a3aab5;
+  --text-muted: #767e8a;
+  --accent-primary: #45937c;
+  --accent-primary-hover: #52a68d;
+  --accent-cite: #dfac68;
+  --accent-cite-bg: #362e23;
+  --scrollbar-track: #23272e;
+  --scrollbar-thumb: #3e4451;
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-app);
+  color: var(--text-main);
+  font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
+    Roboto, sans-serif;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--scrollbar-track);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 4px;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}

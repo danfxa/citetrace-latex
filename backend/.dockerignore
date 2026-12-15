@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+storage/references/*
+storage/embedding_cache/*
+storage/hf_cache/*
+storage/citation_mappings.json
