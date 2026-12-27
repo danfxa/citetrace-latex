@@ -309,11 +309,11 @@ async function saveSupabaseProjectState(
     const dbFileId = p.id.includes("__") ? p.id : `${projectId}__${p.id}`;
     keepIds.add(dbFileId);
     const resolvedPdfKey =
-      p.pdfUrl === "__KEEP_EXISTING__"
+      p.pdfUrl === "__KEEP_EXISTING__" || p.pdfUrl?.startsWith("blob:")
         ? existingStorageById.get(dbFileId) ?? null
-        : p.pdfUrl && !p.pdfUrl.startsWith("blob:")
+        : p.pdfUrl
         ? p.pdfUrl
-        : null;
+        : existingStorageById.get(dbFileId) ?? null;
     allRows.push({
       id: dbFileId,
       project_id: projectId,

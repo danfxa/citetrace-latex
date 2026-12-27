@@ -1,6 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import { access, readFile, rename, rm } from "fs/promises";
 import path from "path";
+import {
+  deletePdfFromSupabaseStorage,
+  downloadPdfFromSupabaseStorage,
+  isSupabaseStorageEnabled,
+} from "@/lib/supabaseStorage";
+
+export const runtime = "nodejs";
+export const maxDuration = 30;
 
 const PDF_DIR = path.join(process.cwd(), ".workspace_data", "pdfs");
 const BACKEND_PDF_DIR = path.resolve(
@@ -12,10 +20,33 @@ const BACKEND_PDF_DIR = path.resolve(
 );
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: { filename: string } }
 ) {
   const safeName = path.basename(decodeURIComponent(context.params.filename));
+  const rawProjectId = req.nextUrl.searchParams.get("projectId") || "default";
+  const projectId = rawProjectId.replace(/[^a-zA-Z0-9_-]/g, "") || "default";
+
+  // 1. Cloud Mode: stream directly from Supabase Storage
+  if (isSupabaseStorageEnabled()) {
+    try {
+      const data = await downloadPdfFromSupabaseStorage(projectId, safeName);
+      if (data) {
+        return new NextResponse(new Uint8Array(data), {
+          status: 200,
+          headers: {
+            "Content-Type": "application/pdf",
+            "Content-Disposition": `inline; filename="${safeName}"`,
+            "Cache-Control": "private, max-age=3600",
+          },
+        });
+      }
+    } catch {
+      // Fall through to local disk check if running locally with Supabase env
+    }
+  }
+
+  // 2. Local Disk Mode
   const candidates = [
     path.join(PDF_DIR, safeName),
     path.join(BACKEND_PDF_DIR, safeName),
@@ -67,10 +98,17 @@ export async function PATCH(
 }
 
 export async function DELETE(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: { filename: string } }
 ) {
   const safeName = path.basename(decodeURIComponent(context.params.filename));
+  const rawProjectId = req.nextUrl.searchParams.get("projectId") || "default";
+  const projectId = rawProjectId.replace(/[^a-zA-Z0-9_-]/g, "") || "default";
+
+  if (isSupabaseStorageEnabled()) {
+    await deletePdfFromSupabaseStorage(projectId, safeName);
+  }
+
   for (const dir of [PDF_DIR, BACKEND_PDF_DIR]) {
     await rm(path.join(dir, safeName), { force: true }).catch(() => {});
   }

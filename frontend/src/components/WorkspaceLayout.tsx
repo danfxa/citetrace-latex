@@ -46,6 +46,11 @@ import {
 } from "@/lib/citationParser";
 import { extractPdfSentencesFromUrl } from "@/lib/pdfClientExtractor";
 import {
+  deletePdfBlobFromIdb,
+  loadPdfBlobFromIdb,
+  savePdfBlobToIdb,
+} from "@/lib/pdfIndexedDb";
+import {
   classifyFolderFileKind,
   uploadProjectFolderChunked,
 } from "@/lib/projectFolderUploader";
@@ -430,8 +435,34 @@ export default function WorkspaceLayout({
         setLastDiskSyncTime(null);
         setLatexFiles(st.latexFiles ?? DEFAULT_LATEX_FILES);
         setLatexFolders(st.latexFolders ?? []);
-        setReferencePdfs(st.referencePdfs ?? []);
+        const loadedPdfs = st.referencePdfs ?? [];
+        setReferencePdfs(loadedPdfs);
         setPdfFolders(st.pdfFolders ?? []);
+
+        // Restore any PDFs that lack a live cloud URL from browser IndexedDB after Hard Refresh
+        if (loadedPdfs.length > 0 && typeof window !== "undefined") {
+          Promise.all(
+            loadedPdfs.map(async (p) => {
+              if (p.pdfUrl && !p.pdfUrl.startsWith("blob:") && !p.pdfUrl.startsWith("idb://")) {
+                return p;
+              }
+              const blob = await loadPdfBlobFromIdb(projId, p.name);
+              if (blob) {
+                return { ...p, pdfUrl: URL.createObjectURL(blob) };
+              }
+              return p;
+            })
+          )
+            .then((hydrated) => {
+              setReferencePdfs((curr) =>
+                curr.map((item) => {
+                  const match = hydrated.find((h) => h.id === item.id);
+                  return match && match.pdfUrl && !item.pdfUrl ? match : item;
+                })
+              );
+            })
+            .catch(() => {});
+        }
         setOpenTabIds(st.openTabIds ?? []);
         setActiveEditorFileId(st.activeEditorFileId ?? "");
         setLastActiveTexId(st.lastActiveTexId ?? "");
@@ -1966,6 +1997,89 @@ export default function WorkspaceLayout({
     setRightPaneMode((prev) => (prev === "compiled" ? "source" : prev));
   };
 
+  /**
+   * Persists an uploaded reference PDF across hard refreshes & devices:
+   * 1) Always caches the binary Blob in browser IndexedDB (instant survival on hard refresh).
+   * 2) Uploads to Supabase Storage (or local disk): direct FormData for <= 3.5 MB,
+   *    or Signed Upload URL directly to Supabase Storage for > 3.5 MB (bypasses Vercel 4.5 MB limit).
+   */
+  const persistUploadedPdf = async (
+    raw: File,
+    projectId: string,
+    matchedKey: string
+  ): Promise<string> => {
+    // 1. Always persist locally in IndexedDB for instant hard-refresh resilience
+    await savePdfBlobToIdb(projectId, raw.name, raw);
+
+    const isCloudMode = process.env.NEXT_PUBLIC_APP_MODE === "cloud";
+    let persistentUrl = URL.createObjectURL(raw);
+
+    // 2. Persist on server (Supabase Storage in cloud, or local disk in dev)
+    try {
+      if (isCloudMode && raw.size > 3.5 * 1024 * 1024) {
+        // Large PDF (> 3.5 MB): direct browser -> Supabase Storage via Signed Upload URL
+        const signRes = await fetch("/api/workspace/pdf", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "signed-upload",
+            projectId,
+            filename: raw.name,
+          }),
+        });
+        if (signRes.ok) {
+          const signed = (await signRes.json()) as {
+            uploadUrl?: string;
+            pdfUrl?: string;
+          };
+          if (signed.uploadUrl && signed.pdfUrl) {
+            const putRes = await fetch(signed.uploadUrl, {
+              method: "PUT",
+              headers: {
+                "Content-Type": "application/pdf",
+                "x-upsert": "true",
+              },
+              body: raw,
+            });
+            if (putRes.ok) {
+              persistentUrl = signed.pdfUrl;
+            }
+          }
+        }
+      } else {
+        const diskForm = new FormData();
+        diskForm.append("file", raw);
+        diskForm.append("projectId", projectId);
+        const diskRes = await fetch("/api/workspace/pdf", {
+          method: "POST",
+          body: diskForm,
+        });
+        if (diskRes.ok) {
+          const saved = (await diskRes.json()) as { pdfUrl?: string };
+          if (saved.pdfUrl) persistentUrl = saved.pdfUrl;
+        }
+      }
+    } catch {
+      // Keep blob URL; IndexedDB copy will transparently restore on hard refresh
+    }
+
+    if (!isCloudMode) {
+      try {
+        const formData = new FormData();
+        formData.append("file", raw);
+        formData.append("citation_key", matchedKey);
+        fetch(`${NLP_BACKEND_URL}/api/references/upload`, {
+          method: "POST",
+          body: formData,
+        }).catch(() => {});
+      } catch {
+        // Ignored
+      }
+    }
+
+    return persistentUrl;
+  };
+
   const handleUploadPdfFiles = async (
     fileList: FileList,
     targetFolder?: string
@@ -2020,36 +2134,11 @@ export default function WorkspaceLayout({
         }
       }
 
-      const isCloudMode = process.env.NEXT_PUBLIC_APP_MODE === "cloud";
-      let persistentUrl = URL.createObjectURL(raw);
-      if (!isCloudMode) {
-        try {
-          const diskForm = new FormData();
-          diskForm.append("file", raw);
-          const diskRes = await fetch("/api/workspace/pdf", {
-            method: "POST",
-            body: diskForm,
-          });
-          if (diskRes.ok) {
-            const saved = (await diskRes.json()) as { pdfUrl: string };
-            persistentUrl = saved.pdfUrl;
-          }
-        } catch {
-          // Keep blob URL
-        }
-
-        try {
-          const formData = new FormData();
-          formData.append("file", raw);
-          formData.append("citation_key", matchedKey);
-          fetch(`${NLP_BACKEND_URL}/api/references/upload`, {
-            method: "POST",
-            body: formData,
-          }).catch(() => {});
-        } catch {
-          // Ignored
-        }
-      }
+      const persistentUrl = await persistUploadedPdf(
+        raw,
+        activeProjectId,
+        matchedKey
+      );
 
       newEntries.push({
         id,
@@ -2062,6 +2151,7 @@ export default function WorkspaceLayout({
       });
     }
 
+    let mergedForSave: ProjectFile[] = [];
     setReferencePdfs((prev) => {
       const existingMap = new Map(prev.map((p) => [p.name.toLowerCase(), p]));
       for (const entry of newEntries) {
@@ -2076,8 +2166,22 @@ export default function WorkspaceLayout({
           existingMap.set(entry.name.toLowerCase(), entry);
         }
       }
-      return Array.from(existingMap.values());
+      mergedForSave = Array.from(existingMap.values());
+      return mergedForSave;
     });
+
+    // Immediately persist PDF metadata rows in Supabase (no waiting for autosave debounce!)
+    if (newEntries.length > 0 && activeProjectId) {
+      fetch("/api/workspace", {
+        method: "POST",
+        headers: getWorkspaceHeaders(true),
+        body: JSON.stringify({
+          action: "upsert_files",
+          projectId: activeProjectId,
+          files: newEntries.map(({ rawFile: _r, ...rest }) => rest),
+        }),
+      }).catch(() => {});
+    }
 
     // Tetapkan dokumen aktif hanya SEKALI di akhir proses batch
     if (newEntries.length > 0) {
@@ -2243,36 +2347,11 @@ export default function WorkspaceLayout({
         matchPdfFilenameToBib(raw.name, bibEntries) ??
         raw.name.replace(/\.pdf$/i, "");
 
-      const isCloudMode = process.env.NEXT_PUBLIC_APP_MODE === "cloud";
-      let persistentUrl = URL.createObjectURL(raw);
-      if (!isCloudMode) {
-        try {
-          const diskForm = new FormData();
-          diskForm.append("file", raw);
-          const diskRes = await fetch("/api/workspace/pdf", {
-            method: "POST",
-            body: diskForm,
-          });
-          if (diskRes.ok) {
-            const saved = (await diskRes.json()) as { pdfUrl: string };
-            persistentUrl = saved.pdfUrl;
-          }
-        } catch {
-          // Keep blob URL
-        }
-
-        try {
-          const formData = new FormData();
-          formData.append("file", raw);
-          formData.append("citation_key", matchedKey);
-          fetch(`${NLP_BACKEND_URL}/api/references/upload`, {
-            method: "POST",
-            body: formData,
-          }).catch(() => {});
-        } catch {
-          // Ignored
-        }
-      }
+      const persistentUrl = await persistUploadedPdf(
+        raw,
+        activeProjectId,
+        matchedKey
+      );
 
       newEntries.push({
         id,
@@ -2301,6 +2380,18 @@ export default function WorkspaceLayout({
       }
       return Array.from(existingMap.values());
     });
+
+    if (newEntries.length > 0 && activeProjectId) {
+      fetch("/api/workspace", {
+        method: "POST",
+        headers: getWorkspaceHeaders(true),
+        body: JSON.stringify({
+          action: "upsert_files",
+          projectId: activeProjectId,
+          files: newEntries.map(({ rawFile: _r, ...rest }) => rest),
+        }),
+      }).catch(() => {});
+    }
 
     if (newEntries.length > 0) {
       setSelectedPdfId((prevSelected) => prevSelected || newEntries[0].id);
@@ -2433,9 +2524,15 @@ export default function WorkspaceLayout({
         });
       }
 
-      await fetch(`/api/workspace/pdf/${encodeURIComponent(target.name)}`, {
-        method: "DELETE",
-      }).catch(() => {});
+      await deletePdfBlobFromIdb(activeProjectId, target.name);
+      await fetch(
+        `/api/workspace/pdf/${encodeURIComponent(
+          target.name
+        )}?projectId=${encodeURIComponent(activeProjectId)}`,
+        {
+          method: "DELETE",
+        }
+      ).catch(() => {});
       await fetch(
         `${NLP_BACKEND_URL}/api/references/pdf/${encodeURIComponent(
           target.name
