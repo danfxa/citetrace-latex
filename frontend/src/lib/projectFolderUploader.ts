@@ -26,6 +26,30 @@ const TEXT_CODE_EXTENSIONS = [
   ".clo",
   ".txt",
   ".md",
+  ".py",
+  ".r",
+  ".m",
+  ".c",
+  ".cpp",
+  ".h",
+  ".hpp",
+  ".java",
+  ".js",
+  ".ts",
+  ".jsx",
+  ".tsx",
+  ".sh",
+  ".sql",
+  ".csv",
+  ".tsv",
+  ".dat",
+  ".json",
+  ".yaml",
+  ".yml",
+  ".xml",
+  ".ipynb",
+  ".cfg",
+  ".ini",
 ];
 
 const IGNORED_DIRS = new Set([
@@ -63,15 +87,7 @@ export function classifyFolderFileKind(filename: string): FileKind | null {
   if (IGNORED_EXTENSIONS.some((ext) => lower.endsWith(ext))) return null;
   if (lower.endsWith(".tex")) return "tex";
   if (lower.endsWith(".bib")) return "bib";
-  if (
-    lower.endsWith(".sty") ||
-    lower.endsWith(".cls") ||
-    lower.endsWith(".bst") ||
-    lower.endsWith(".def") ||
-    lower.endsWith(".clo") ||
-    lower.endsWith(".txt") ||
-    lower.endsWith(".md")
-  ) {
+  if (TEXT_CODE_EXTENSIONS.some((ext) => lower.endsWith(ext))) {
     return "sty";
   }
   if (IMAGE_EXTENSIONS.some((ext) => lower.endsWith(ext))) return "image";

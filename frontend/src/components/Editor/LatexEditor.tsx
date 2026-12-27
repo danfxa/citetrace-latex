@@ -580,7 +580,29 @@ export default function LatexEditor({
 
   const isBinaryAsset =
     file?.kind === "image" || file?.kind === "asset-pdf";
-  const language = file?.kind === "bib" ? "bibtex" : "latex";
+  const lowerName = (file?.name ?? "").toLowerCase();
+  const language =
+    file?.kind === "bib"
+      ? "bibtex"
+      : lowerName.endsWith(".py")
+      ? "python"
+      : lowerName.endsWith(".json") || lowerName.endsWith(".ipynb")
+      ? "json"
+      : lowerName.endsWith(".js") || lowerName.endsWith(".jsx")
+      ? "javascript"
+      : lowerName.endsWith(".ts") || lowerName.endsWith(".tsx")
+      ? "typescript"
+      : lowerName.endsWith(".sql")
+      ? "sql"
+      : lowerName.endsWith(".sh")
+      ? "shell"
+      : lowerName.endsWith(".yaml") || lowerName.endsWith(".yml")
+      ? "yaml"
+      : lowerName.endsWith(".md")
+      ? "markdown"
+      : lowerName.endsWith(".csv") || lowerName.endsWith(".txt")
+      ? "plaintext"
+      : "latex";
 
   const latexFigureSnippet = file
     ? `\\begin{figure}[htbp]\n  \\centering\n  \\includegraphics[width=0.8\\textwidth]{${

@@ -45,7 +45,10 @@ import {
   parseBibEntries,
 } from "@/lib/citationParser";
 import { extractPdfSentencesFromUrl } from "@/lib/pdfClientExtractor";
-import { uploadProjectFolderChunked } from "@/lib/projectFolderUploader";
+import {
+  classifyFolderFileKind,
+  uploadProjectFolderChunked,
+} from "@/lib/projectFolderUploader";
 import { createZipBlob, ZipEntryInput } from "@/lib/zipBuilder";
 import {
   AuthUser,
@@ -66,24 +69,8 @@ import {
 const NLP_BACKEND_URL =
   process.env.NEXT_PUBLIC_NLP_API_URL ?? "http://localhost:8000";
 
-const IMAGE_EXTENSIONS = [
-  ".png",
-  ".jpg",
-  ".jpeg",
-  ".gif",
-  ".webp",
-  ".svg",
-  ".eps",
-];
-
 function classifyProjectFileKind(filename: string): FileKind | null {
-  const lower = filename.toLowerCase();
-  if (lower.endsWith(".tex")) return "tex";
-  if (lower.endsWith(".bib")) return "bib";
-  if (lower.endsWith(".sty") || lower.endsWith(".cls")) return "sty";
-  if (IMAGE_EXTENSIONS.some((ext) => lower.endsWith(ext))) return "image";
-  if (lower.endsWith(".pdf")) return "asset-pdf";
-  return null;
+  return classifyFolderFileKind(filename);
 }
 
 const INITIAL_TEX = String.raw`\documentclass[11pt]{article}

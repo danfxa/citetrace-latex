@@ -42,7 +42,7 @@ interface LatexFileManagerProps {
 }
 
 const ACCEPTED_PROJECT_FILES =
-  ".tex,.bib,.sty,.cls,.png,.jpg,.jpeg,.gif,.webp,.svg,.eps,.pdf,image/*,application/pdf";
+  ".tex,.bib,.sty,.cls,.bst,.def,.clo,.py,.r,.m,.c,.cpp,.h,.hpp,.java,.js,.ts,.sh,.sql,.csv,.tsv,.dat,.json,.yaml,.yml,.xml,.ipynb,.txt,.md,.png,.jpg,.jpeg,.gif,.webp,.svg,.eps,.pdf,image/*,application/pdf";
 
 const ACCEPTED_MEDIA_ONLY =
   ".png,.jpg,.jpeg,.gif,.webp,.svg,.eps,.pdf,image/*,application/pdf";
