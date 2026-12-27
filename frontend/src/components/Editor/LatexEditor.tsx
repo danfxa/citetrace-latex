@@ -53,10 +53,12 @@ export type EditorCommandType =
   | "cite"
   | "figure"
   | "table"
-  | "equation";
+  | "equation"
+  | "insert_text";
 
 export interface EditorCommandRequest {
   type: EditorCommandType;
+  text?: string;
   timestamp: number;
 }
 
@@ -216,7 +218,7 @@ export default function LatexEditor({
 
   // Run formatting / insertion command directly inside Monaco
   const runEditorCommand = useCallback(
-    (type: EditorCommandType) => {
+    (type: EditorCommandType, payloadText?: string) => {
       if (viewMode === "visual") {
         setViewMode("code");
       }
@@ -240,6 +242,58 @@ export default function LatexEditor({
       const model = editor.getModel();
       const selection = editor.getSelection();
       if (!model || !selection) return;
+
+      if (type === "insert_text" && payloadText) {
+        const lineContent = model.getLineContent(selection.startLineNumber);
+        const charBefore =
+          selection.startColumn > 1
+            ? lineContent[selection.startColumn - 2]
+            : "";
+        const needsLeadingSpace = Boolean(charBefore && !/\s/.test(charBefore));
+        const textToInsert = needsLeadingSpace
+          ? ` ${payloadText}`
+          : payloadText;
+
+        editor.pushUndoStop();
+        editor.executeEdits("pdf-paraphrase", [
+          {
+            range: selection,
+            text: textToInsert,
+            forceMoveMarkers: true,
+          },
+        ]);
+        editor.pushUndoStop();
+
+        const newPos = editor.getPosition();
+        if (newPos) {
+          editor.revealLineInCenter(newPos.lineNumber);
+          const monacoInstance = monacoRef.current;
+          if (monacoInstance) {
+            const dec = editor.deltaDecorations(
+              [],
+              [
+                {
+                  range: new monacoInstance.Range(
+                    selection.startLineNumber,
+                    1,
+                    newPos.lineNumber,
+                    1
+                  ),
+                  options: {
+                    isWholeLine: true,
+                    className: "bg-emerald-500/15 border-l-4 border-emerald-500",
+                  },
+                },
+              ]
+            );
+            setTimeout(() => {
+              editorRef.current?.deltaDecorations(dec, []);
+            }, 2200);
+          }
+        }
+        editor.focus();
+        return;
+      }
 
       const selectedText = model.getValueInRange(selection);
 
@@ -313,12 +367,12 @@ export default function LatexEditor({
     [viewMode]
   );
 
-  // Execute external commands sent from top header menu bar or icon rail
+  // Execute external commands sent from top header menu bar, icon rail, or PDF paraphrase
   useEffect(() => {
     if (!editorCommand) return;
     if (handledCmdRef.current === editorCommand.timestamp) return;
     handledCmdRef.current = editorCommand.timestamp;
-    runEditorCommand(editorCommand.type);
+    runEditorCommand(editorCommand.type, editorCommand.text);
   }, [editorCommand, runEditorCommand]);
 
   // 1. One-shot navigation jump (outline or citation tracker)

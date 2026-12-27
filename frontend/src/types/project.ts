@@ -55,6 +55,8 @@ export interface CandidateMatch {
   matched_sentence: string;
   union_bbox: BoundingBox;
   line_bboxes: BoundingBox[];
+  verdict?: "strong" | "partial" | "weak";
+  reason?: string;
 }
 
 export interface CitationVerifyResponse {
@@ -64,6 +66,8 @@ export interface CitationVerifyResponse {
   best_match: CandidateMatch;
   alternatives: CandidateMatch[];
   total_sentences_indexed: number;
+  filtered_references_count?: number;
+  engine?: string;
 }
 
 export interface DetectedCitation {

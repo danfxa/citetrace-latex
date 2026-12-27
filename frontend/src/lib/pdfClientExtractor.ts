@@ -56,6 +56,15 @@ const ACADEMIC_ABBREVIATIONS = new Set([
   "intl.",
 ]);
 
+const REFERENCE_SECTION_HEADING_RE =
+  /^(?:(?:\d+|[ivxlc]+)\.?\s+)?(?:references|bibliography|daftar\s+pustaka|works\s+cited|literature\s+cited|cited\s+literature|referensi|kepustakaan|pustaka\s+acuan)\s*$/i;
+
+const APPENDIX_SECTION_HEADING_RE =
+  /^(?:(?:[a-z]|\d+)\.?\s+)?(?:appendix|appendices|lampiran|supplementary\s+material)\b/i;
+
+const ACKNOWLEDGMENT_HEADING_RE =
+  /^(?:(?:\d+|[ivxlc]+)\.?\s+)?(?:acknowledg(?:e)?ments?|funding|conflict\s+of\s+interest|competing\s+interests|author\s+contributions|ucapan\s+terima\s+kasih)\s*$/i;
+
 const sentenceCache = new Map<string, ExtractedPdfSentence[]>();
 
 function clamp01(v: number): number {
@@ -99,6 +108,72 @@ function isSentenceBoundary(currentWord: string, nextWord: string | null): boole
   return /^[A-Z0-9]/.test(nextClean);
 }
 
+/**
+ * Detects bibliography/reference entries, affiliations, URLs, and table junk so
+ * citation verification focuses strictly on real academic body prose.
+ */
+function isLikelyReferenceOrMetadata(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length < 32) return true;
+
+  // Reject numbered/bracketed bibliography entries like "[12] A. Smith, B. Jones..."
+  if (/^\[\d{1,3}\]\s+[A-Z]/.test(trimmed)) return true;
+  if (
+    /^\d{1,3}\.\s+[A-Z][a-zA-Z'-]+,?\s+[A-Z]\./.test(trimmed) &&
+    /(?:19|20)\d{2}/.test(trimmed)
+  ) {
+    return true;
+  }
+
+  let bibSignals = 0;
+  // Author-initial patterns (e.g. "Vaswani, A." or "A. Vaswani, N. Shazeer")
+  const initialMatches =
+    trimmed.match(/\b[A-Z]\.\s*(?:[A-Z]\.\s*)?[A-Z][a-z]{2,}\b|\b[A-Z][a-z]{2,},\s*[A-Z]\./g) ??
+    [];
+  if (initialMatches.length >= 2) bibSignals += 2;
+  else if (initialMatches.length === 1 && /^\s*[A-Z][a-z]+,\s*[A-Z]\./.test(trimmed)) {
+    bibSignals += 2;
+  }
+
+  // Publication years & page/volume markers
+  if (/\b(?:pp\.?\s*\d+[-–]\d+|vol\.?\s*\d+|no\.?\s*\d+|pages?\s+\d+[-–]\d+)\b/i.test(trimmed)) {
+    bibSignals += 2;
+  }
+  if (/\b(?:doi:|doi\.org|arxiv:|isbn\b|issn\b|https?:\/\/)/i.test(trimmed)) {
+    bibSignals += 2;
+  }
+  if (
+    /\b(?:proceedings\s+of|in:\s*proc|ieee\s+trans|acm\s+trans|journal\s+of|springer|elsevier|wiley|mit\s+press|cambridge\s+university\s+press|advances\s+in\s+neural|icml|neurips|cvpr|acl|emnlp|aaai)\b/i.test(
+      trimmed
+    ) &&
+    /(?:19|20)\d{2}/.test(trimmed)
+  ) {
+    bibSignals += 2;
+  }
+  if (/\((?:19|20)\d{2}[a-z]?\)\./.test(trimmed)) {
+    bibSignals += 1;
+  }
+  if (bibSignals >= 3) return true;
+
+  // Author affiliation / contact / copyright blocks
+  if (
+    /@[a-z0-9.-]+\.[a-z]{2,}/i.test(trimmed) ||
+    /\b(?:corresponding\s+author|received\s+\d+|accepted\s+\d+|published\s+online|all\s+rights\s+reserved|©\s*(?:19|20)\d{2})\b/i.test(
+      trimmed
+    )
+  ) {
+    return true;
+  }
+
+  // Reject table rows / numeric dumps (high digit/punctuation ratio)
+  const letters = (trimmed.match(/[a-zA-Z]/g) ?? []).length;
+  const digits = (trimmed.match(/\d/g) ?? []).length;
+  if (letters < Math.max(20, Math.floor(trimmed.length * 0.5))) return true;
+  if (digits > letters * 0.45) return true;
+
+  return false;
+}
+
 function computeBboxes(
   words: RawWordBox[],
   pageWidth: number,
@@ -134,24 +209,27 @@ function computeBboxes(
 }
 
 /**
- * Extracts academic sentences and exact physical bounding boxes directly in the
- * browser via `pdfjs-dist` (zero Python backend required). Results are cached per `pdfUrl`.
+ * Extracts clean academic body sentences and exact physical bounding boxes
+ * directly in the browser via `pdfjs-dist`, automatically excluding References /
+ * Bibliography sections, running headers/footers, and table/metadata noise.
  */
 export async function extractPdfSentencesFromUrl(
   pdfUrl: string,
   maxPages = 60
 ): Promise<ExtractedPdfSentence[]> {
-  const cached = sentenceCache.get(pdfUrl);
+  const cacheKey = `v2:${pdfUrl}`;
+  const cached = sentenceCache.get(cacheKey);
   if (cached) return cached;
 
   const { pdfjs } = await import("react-pdf");
   // Always override pdfjs default ("pdf.worker.mjs") with our same-origin bundled worker
   pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
 
-  // Fetch PDF bytes directly so both blob: URLs and HTTP URLs load cleanly without CORS/worker quirks
   const res = await fetch(pdfUrl);
   if (!res.ok) {
-    throw new Error(`File PDF tidak dapat dibaca (HTTP ${res.status}). Silakan unggah ulang PDF di tab Referensi PDF.`);
+    throw new Error(
+      `File PDF tidak dapat dibaca (HTTP ${res.status}). Silakan unggah ulang PDF di tab Referensi PDF.`
+    );
   }
   const bytes = new Uint8Array(await res.arrayBuffer());
   const loadingTask = pdfjs.getDocument({ data: bytes });
@@ -159,6 +237,8 @@ export async function extractPdfSentencesFromUrl(
 
   const extracted: ExtractedPdfSentence[] = [];
   const totalPages = Math.min(pdfDoc.numPages, maxPages);
+  let inReferencesSection = false;
+  let inAcknowledgmentSection = false;
 
   for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
     const page = await pdfDoc.getPage(pageNum);
@@ -175,16 +255,18 @@ export async function extractPdfSentencesFromUrl(
       const tx = item.transform; // [scaleX, skewY, skewX, scaleY, x, y]
       const fontHeight = Math.max(Math.hypot(tx[2], tx[3]), 8);
       const x0 = tx[4];
-      // PDF coordinates have origin at bottom-left; convert to top-left
       const yBottom = pageHeight - tx[5];
       const y0 = Math.max(0, yBottom - fontHeight * 0.9);
       const y1 = Math.min(pageHeight, yBottom + fontHeight * 0.2);
-      const itemWidth = Math.max(item.width || str.length * fontHeight * 0.45, 2);
 
-      // Quantize Y into ~6pt line buckets so words on the same visual line group cleanly
+      // Skip running headers & footers (extreme top/bottom 4.5% of page)
+      const ny0 = y0 / Math.max(pageHeight, 1);
+      const ny1 = y1 / Math.max(pageHeight, 1);
+      if (ny1 < 0.045 || ny0 > 0.945) continue;
+
+      const itemWidth = Math.max(item.width || str.length * fontHeight * 0.45, 2);
       const lineKey = Math.round(y0 / 6);
 
-      // Split multi-word text items proportionally by character offset
       const parts = str.split(/\s+/).filter(Boolean);
       if (parts.length <= 1) {
         rawWords.push({
@@ -218,14 +300,82 @@ export async function extractPdfSentencesFromUrl(
 
     if (rawWords.length === 0) continue;
 
-    // Segment into sentences
+    // Group words into visual lines to detect section headings (References / Bibliography / Appendix)
+    const visualLines: RawWordBox[][] = [];
+    let currentLine: RawWordBox[] = [];
+    for (const w of rawWords) {
+      if (
+        currentLine.length === 0 ||
+        Math.abs(currentLine[0].lineKey - w.lineKey) <= 1
+      ) {
+        currentLine.push(w);
+      } else {
+        visualLines.push(currentLine);
+        currentLine = [w];
+      }
+    }
+    if (currentLine.length > 0) visualLines.push(currentLine);
+
+    const bodyWords: RawWordBox[] = [];
+    const canEnterReferences =
+      totalPages <= 2 || pageNum >= Math.max(2, Math.floor(totalPages * 0.35));
+
+    for (const lineWords of visualLines) {
+      const lineText = lineWords
+        .map((w) => w.text)
+        .join(" ")
+        .replace(/\s+/g, " ")
+        .trim();
+      // Normalize spaced-out headings like "R E F E R E N C E S"
+      const compactHeading = lineText.replace(/^([A-Za-z]\s+){5,}[A-Za-z]$/, (m) =>
+        m.replace(/\s+/g, "")
+      );
+
+      if (
+        canEnterReferences &&
+        lineText.length <= 48 &&
+        REFERENCE_SECTION_HEADING_RE.test(compactHeading)
+      ) {
+        inReferencesSection = true;
+        inAcknowledgmentSection = false;
+        continue;
+      }
+
+      if (
+        inReferencesSection &&
+        lineText.length <= 64 &&
+        APPENDIX_SECTION_HEADING_RE.test(compactHeading)
+      ) {
+        inReferencesSection = false;
+        inAcknowledgmentSection = false;
+      }
+
+      if (
+        canEnterReferences &&
+        !inReferencesSection &&
+        lineText.length <= 48 &&
+        ACKNOWLEDGMENT_HEADING_RE.test(compactHeading)
+      ) {
+        inAcknowledgmentSection = true;
+        continue;
+      }
+
+      if (inReferencesSection || inAcknowledgmentSection) {
+        continue;
+      }
+
+      bodyWords.push(...lineWords);
+    }
+
+    if (bodyWords.length === 0) continue;
+
+    // Segment clean body words into sentences
     let currentWords: RawWordBox[] = [];
     const flushSentence = () => {
-      if (currentWords.length < 4) {
+      if (currentWords.length < 6) {
         currentWords = [];
         return;
       }
-      // Rejoin hyphenated line breaks
       const joined = currentWords
         .map((w) => w.text)
         .join(" ")
@@ -233,43 +383,39 @@ export async function extractPdfSentencesFromUrl(
         .replace(/\s+/g, " ")
         .trim();
 
-      if (joined.length >= 20) {
-        const alphaCount = (joined.match(/[a-zA-Z]/g) ?? []).length;
-        if (alphaCount >= Math.max(10, Math.floor(joined.length * 0.4))) {
-          const { lineBboxes, unionBbox } = computeBboxes(
-            currentWords,
-            pageWidth,
-            pageHeight
-          );
-          extracted.push({
-            page_number: pageNum,
-            page_width: +pageWidth.toFixed(2),
-            page_height: +pageHeight.toFixed(2),
-            text: joined,
-            union_bbox: unionBbox,
-            line_bboxes: lineBboxes,
-          });
-        }
+      if (!isLikelyReferenceOrMetadata(joined)) {
+        const { lineBboxes, unionBbox } = computeBboxes(
+          currentWords,
+          pageWidth,
+          pageHeight
+        );
+        extracted.push({
+          page_number: pageNum,
+          page_width: +pageWidth.toFixed(2),
+          page_height: +pageHeight.toFixed(2),
+          text: joined,
+          union_bbox: unionBbox,
+          line_bboxes: lineBboxes,
+        });
       }
       currentWords = [];
     };
 
-    for (let i = 0; i < rawWords.length; i++) {
-      const w = rawWords[i];
+    for (let i = 0; i < bodyWords.length; i++) {
+      const w = bodyWords[i];
       currentWords.push(w);
-      const nextText = i + 1 < rawWords.length ? rawWords[i + 1].text : null;
-      if (isSentenceBoundary(w.text, nextText) || currentWords.length >= 90) {
+      const nextText = i + 1 < bodyWords.length ? bodyWords[i + 1].text : null;
+      if (isSentenceBoundary(w.text, nextText) || currentWords.length >= 85) {
         flushSentence();
       }
     }
     flushSentence();
   }
 
-  // Keep memory bounded (max 15 PDFs cached in browser)
   if (sentenceCache.size >= 15) {
     const oldest = sentenceCache.keys().next().value;
     if (oldest) sentenceCache.delete(oldest);
   }
-  sentenceCache.set(pdfUrl, extracted);
+  sentenceCache.set(cacheKey, extracted);
   return extracted;
 }

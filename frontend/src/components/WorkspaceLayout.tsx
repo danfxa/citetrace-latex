@@ -333,10 +333,13 @@ export default function WorkspaceLayout({
   >(null);
   const topMenuBarRef = useRef<HTMLDivElement>(null);
 
-  const dispatchEditorCommand = useCallback((type: EditorCommandType) => {
-    setOpenTopMenu(null);
-    setEditorCommand({ type, timestamp: Date.now() });
-  }, []);
+  const dispatchEditorCommand = useCallback(
+    (type: EditorCommandType, text?: string) => {
+      setOpenTopMenu(null);
+      setEditorCommand({ type, text, timestamp: Date.now() });
+    },
+    []
+  );
 
   useEffect(() => {
     if (!openTopMenu) return;
@@ -2977,8 +2980,38 @@ export default function WorkspaceLayout({
         onOpenPdfManager={() => setSidebarSection("pdf")}
         sourcePdfUrl={activeSourcePdf?.pdfUrl ?? null}
         sourcePdfName={activeSourcePdf?.name}
+        sourcePdfCitationKey={
+          activeSourcePdf?.citationKey ||
+          activeSourcePdf?.name.replace(/\.pdf$/i, "") ||
+          null
+        }
         verification={verification}
         verificationError={verificationError}
+        onInsertParaphrase={(latexText, citedKey) => {
+          // Ensure a .tex file is active before inserting into Monaco
+          let targetTex =
+            activeEditorFile && activeEditorFile.kind === "tex"
+              ? activeEditorFile
+              : latexFiles.find((f) => f.id === lastActiveTexId) ??
+                mainDocumentFile ??
+                latexFiles.find((f) => f.kind === "tex") ??
+                null;
+          if (targetTex && targetTex.id !== activeEditorFile?.id) {
+            activateLatexTab(targetTex);
+            setTimeout(() => {
+              dispatchEditorCommand("insert_text", latexText);
+            }, 80);
+          } else {
+            dispatchEditorCommand("insert_text", latexText);
+          }
+          recordChangeLog({
+            action: "edit_file",
+            fileId: targetTex?.id,
+            fileName: targetTex?.name,
+            summary: `Menyisipkan parafrase AI + \\cite{${citedKey}} dari PDF sumber`,
+            saveSnapshot: false,
+          });
+        }}
       />
     );
   };

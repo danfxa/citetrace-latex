@@ -65,8 +65,10 @@ interface PdfPaneProps {
   onOpenPdfManager: () => void;
   sourcePdfUrl: string | null;
   sourcePdfName?: string;
+  sourcePdfCitationKey?: string | null;
   verification: CitationVerifyResponse | null;
   verificationError: string | null;
+  onInsertParaphrase?: (latexText: string, citationKey: string) => void;
 }
 
 export default function PdfPane({
@@ -92,8 +94,10 @@ export default function PdfPane({
   onOpenPdfManager,
   sourcePdfUrl,
   sourcePdfName,
+  sourcePdfCitationKey,
   verification,
   verificationError,
+  onInsertParaphrase,
 }: PdfPaneProps) {
   const quickPdfInputRef = useRef<HTMLInputElement>(null);
   const splitContainerRef = useRef<HTMLDivElement>(null);
@@ -339,7 +343,9 @@ export default function PdfPane({
         <SourcePdfHighlighter
           pdfUrl={sourcePdfUrl}
           pdfName={sourcePdfName}
+          citationKey={sourcePdfCitationKey}
           verification={verification}
+          onInsertParaphrase={onInsertParaphrase}
         />
       </div>
     </div>
