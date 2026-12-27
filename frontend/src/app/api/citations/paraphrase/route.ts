@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { callGeminiFlashJson } from "@/lib/geminiModels";
 
 export const runtime = "nodejs";
 export const maxDuration = 30;
@@ -52,18 +53,6 @@ async function callGeminiParaphrase(
   style: "formal" | "concise",
   apiKey: string
 ): Promise<{ paraphrase: string; modelUsed: string }> {
-  const preferred =
-    process.env.GEMINI_LLM_MODEL?.trim() || "gemini-2.5-flash-lite";
-  const models = Array.from(
-    new Set([
-      preferred,
-      "gemini-2.5-flash-lite",
-      "gemini-2.5-flash",
-      "gemini-2.0-flash-lite",
-      "gemini-2.0-flash",
-    ])
-  );
-
   const targetLangLabel =
     language === "en" ? "academic English" : "Bahasa Indonesia akademik baku";
   const styleHint =
@@ -85,57 +74,21 @@ Rules:
 4. Do NOT include any citation command (\\cite{...}), author-year brackets, or quotation marks—citation will be appended automatically.
 5. Return strict JSON: {"paraphrase":"..."}`;
 
-  let lastErr: Error | null = null;
+  const { data, modelUsed } = await callGeminiFlashJson<{
+    paraphrase?: string;
+  }>({
+    prompt,
+    apiKey,
+    temperature: 0.35,
+    maxOutputTokens: 1024,
+    timeoutMs: 18000,
+  });
 
-  for (const model of models) {
-    try {
-      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-        model
-      )}:generateContent?key=${encodeURIComponent(apiKey)}`;
-
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: {
-            temperature: 0.35,
-            maxOutputTokens: 380,
-            responseMimeType: "application/json",
-          },
-        }),
-        signal: AbortSignal.timeout(16000),
-      });
-
-      if (!res.ok) {
-        const errText = await res.text().catch(() => res.statusText);
-        lastErr = new Error(`Gemini (${res.status}): ${errText.slice(0, 200)}`);
-        continue;
-      }
-
-      const json = (await res.json()) as {
-        candidates?: Array<{
-          content?: { parts?: Array<{ text?: string }> };
-        }>;
-      };
-      const rawText = json.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-      if (!rawText) continue;
-
-      const cleaned = rawText
-        .replace(/^```json\s*/i, "")
-        .replace(/^```\s*/i, "")
-        .replace(/\s*```$/i, "")
-        .trim();
-      const parsed = JSON.parse(cleaned) as { paraphrase?: string };
-      if (parsed.paraphrase && parsed.paraphrase.trim()) {
-        return { paraphrase: parsed.paraphrase.trim(), modelUsed: model };
-      }
-    } catch (err) {
-      lastErr = err instanceof Error ? err : new Error(String(err));
-    }
+  if (!data.paraphrase || !data.paraphrase.trim()) {
+    throw new Error("Gemini tidak mengembalikan teks parafrase.");
   }
 
-  throw lastErr ?? new Error("Gagal memproses parafrase dengan Gemini AI.");
+  return { paraphrase: data.paraphrase.trim(), modelUsed };
 }
 
 export async function POST(req: NextRequest) {

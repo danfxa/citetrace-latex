@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { BoundingBox, CandidateMatch } from "@/types/project";
+import { callGeminiFlashJson as callSharedGeminiFlashJson } from "@/lib/geminiModels";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -363,62 +364,19 @@ function bm25ScoreSentences(queries: string[], sentences: string[]): number[] {
 async function callGeminiFlashJson<T>(
   prompt: string,
   apiKey: string,
-  maxOutputTokens = 420
+  maxOutputTokens = 1024
 ): Promise<{ data: T; modelUsed: string } | null> {
-  const preferred =
-    process.env.GEMINI_LLM_MODEL?.trim() || "gemini-2.5-flash-lite";
-  const models = Array.from(
-    new Set([
-      preferred,
-      "gemini-2.5-flash-lite",
-      "gemini-2.5-flash",
-      "gemini-2.0-flash-lite",
-      "gemini-2.0-flash",
-    ])
-  );
-
-  for (const model of models) {
-    try {
-      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-        model
-      )}:generateContent?key=${encodeURIComponent(apiKey)}`;
-
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: {
-            temperature: 0,
-            maxOutputTokens,
-            responseMimeType: "application/json",
-          },
-        }),
-        signal: AbortSignal.timeout(14000),
-      });
-
-      if (!res.ok) continue;
-
-      const json = (await res.json()) as {
-        candidates?: Array<{
-          content?: { parts?: Array<{ text?: string }> };
-        }>;
-      };
-      const rawText = json.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-      if (!rawText) continue;
-
-      const cleaned = rawText
-        .replace(/^```json\s*/i, "")
-        .replace(/^```\s*/i, "")
-        .replace(/\s*```$/i, "")
-        .trim();
-      const parsed = JSON.parse(cleaned) as T;
-      return { data: parsed, modelUsed: model };
-    } catch {
-      // Try next Flash model
-    }
+  try {
+    return await callSharedGeminiFlashJson<T>({
+      prompt,
+      apiKey,
+      temperature: 0,
+      maxOutputTokens: Math.max(maxOutputTokens, 768),
+      timeoutMs: 16000,
+    });
+  } catch {
+    return null;
   }
-  return null;
 }
 
 async function expandCrossLingualQuery(
