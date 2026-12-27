@@ -14,6 +14,7 @@ import {
 import os from "os";
 import path from "path";
 import { promisify } from "util";
+import { isSupabaseEnabled, supabaseFetch } from "@/lib/collaborationStore";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -354,11 +355,13 @@ export async function POST(req: NextRequest) {
 
   try {
     const {
+      projectId,
       activeFileName,
       texContent,
       bibContent,
       projectFiles = [],
     } = (await req.json()) as {
+      projectId?: string;
       activeFileName?: string;
       texContent?: string;
       bibContent?: string;
@@ -427,6 +430,51 @@ export async function POST(req: NextRequest) {
         }
       })
     );
+
+    // Server-side Supabase asset hydration: loads project images/PDF figures directly
+    // from Supabase so the browser never has to re-upload huge base64 payloads over Vercel's 4.5 MB limit.
+    if (projectId && isSupabaseEnabled()) {
+      try {
+        const cleanPid = projectId.replace(/[^a-zA-Z0-9_-]/g, "");
+        if (cleanPid) {
+          const existingBinaryKeys = new Set(
+            binaryAssets.map(
+              (a) => `${(a.folder ?? "").toLowerCase()}/${a.name.toLowerCase()}`
+            )
+          );
+          const dbAssets = (await supabaseFetch("project_files", {
+            query: `project_id=eq.${encodeURIComponent(cleanPid)}&kind=in.(image,asset-pdf)&select=name,folder,kind,storage_key&limit=200`,
+          })) as Array<{
+            name?: string;
+            folder?: string | null;
+            kind?: string;
+            storage_key?: string | null;
+          }>;
+
+          for (const row of dbAssets ?? []) {
+            if (!row.name || !row.storage_key) continue;
+            const folder = row.folder ?? undefined;
+            const key = `${(folder ?? "").toLowerCase()}/${row.name.toLowerCase()}`;
+            if (existingBinaryKeys.has(key)) continue;
+
+            if (row.storage_key.startsWith("data:") && row.storage_key.includes(",")) {
+              const cleanB64 = row.storage_key.split(",")[1];
+              if (cleanB64) {
+                existingBinaryKeys.add(key);
+                binaryAssets.push({
+                  name: row.name,
+                  folder,
+                  base64: cleanB64,
+                  bytes: Buffer.from(cleanB64, "base64"),
+                });
+              }
+            }
+          }
+        }
+      } catch {
+        // Non-fatal: proceed with any inline/disk assets already resolved
+      }
+    }
 
     if (
       bibContent &&

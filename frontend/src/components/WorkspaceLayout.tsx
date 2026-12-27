@@ -2540,28 +2540,29 @@ export default function WorkspaceLayout({
   };
 
   const executeCompile = async (target: ProjectFile) => {
-    let totalAssetBase64Bytes = 0;
-    const MAX_TOTAL_ASSET_BYTES = 4.2 * 1024 * 1024; // stay safely under Netlify's 6MB payload limit
+    const isCloudMode = process.env.NEXT_PUBLIC_APP_MODE === "cloud";
+    let totalInlineBase64Chars = 0;
+    // Stay strictly under Vercel's 4.5 MB serverless request body limit.
+    // Already-saved assets in Supabase are hydrated server-side by /api/compile via projectId!
+    const MAX_INLINE_BASE64_CHARS = 2_400_000;
 
     const supportingFiles = await Promise.all(
       latexFiles
         .filter((f) => f.id !== target.id)
         .map(async (f) => {
           let base64Content: string | undefined;
-          if (
-            (f.kind === "image" || f.kind === "asset-pdf") &&
-            f.assetUrl &&
-            !f.localPath
-          ) {
+          const isBinary = f.kind === "image" || f.kind === "asset-pdf";
+          const alreadyInCloud =
+            isCloudMode && persistedAssetIdsRef.current.has(f.id);
+
+          if (isBinary && f.assetUrl && !f.localPath && !alreadyInCloud) {
             if (f.assetUrl.startsWith("data:") && f.assetUrl.includes(",")) {
               const b64 = f.assetUrl.split(",")[1];
-              const approxBytes = Math.floor((b64.length * 3) / 4);
               if (
-                approxBytes > 0 &&
-                approxBytes <= 3 * 1024 * 1024 &&
-                totalAssetBase64Bytes + approxBytes <= MAX_TOTAL_ASSET_BYTES
+                b64.length > 0 &&
+                totalInlineBase64Chars + b64.length <= MAX_INLINE_BASE64_CHARS
               ) {
-                totalAssetBase64Bytes += approxBytes;
+                totalInlineBase64Chars += b64.length;
                 base64Content = b64;
               }
             } else {
@@ -2569,12 +2570,11 @@ export default function WorkspaceLayout({
                 const assetRes = await fetch(f.assetUrl);
                 if (assetRes.ok) {
                   const buf = await assetRes.arrayBuffer();
+                  const estB64Len = Math.ceil((buf.byteLength * 4) / 3);
                   if (
                     buf.byteLength > 0 &&
-                    buf.byteLength <= 3 * 1024 * 1024 &&
-                    totalAssetBase64Bytes + buf.byteLength <= MAX_TOTAL_ASSET_BYTES
+                    totalInlineBase64Chars + estB64Len <= MAX_INLINE_BASE64_CHARS
                   ) {
-                    totalAssetBase64Bytes += buf.byteLength;
                     const bytes = new Uint8Array(buf);
                     let binary = "";
                     const chunkSize = 0x8000;
@@ -2583,7 +2583,9 @@ export default function WorkspaceLayout({
                         ...Array.from(bytes.subarray(i, i + chunkSize))
                       );
                     }
-                    base64Content = btoa(binary);
+                    const encoded = btoa(binary);
+                    totalInlineBase64Chars += encoded.length;
+                    base64Content = encoded;
                   }
                 }
               } catch {
@@ -2595,7 +2597,7 @@ export default function WorkspaceLayout({
             name: f.name,
             folder: f.folder,
             kind: f.kind,
-            content: f.content ?? "",
+            content: isBinary ? undefined : f.content ?? "",
             storedAssetName: f.storedAssetName,
             localPath: f.localPath,
             base64Content,
@@ -2607,6 +2609,7 @@ export default function WorkspaceLayout({
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
+        projectId: activeProjectId,
         activeFileName: target.name,
         texContent: target.content ?? "",
         projectFiles: supportingFiles,
