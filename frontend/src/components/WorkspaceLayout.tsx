@@ -188,6 +188,9 @@ export default function WorkspaceLayout({
   const isSwitchingProjectRef = useRef(false);
   const dirtyLatexFileIdsRef = useRef<Set<string>>(new Set());
   const persistedAssetIdsRef = useRef<Set<string>>(new Set());
+  const verificationCacheRef = useRef<Map<string, CitationVerifyResponse>>(
+    new Map()
+  );
 
   const [activeProjectId, setActiveProjectId] = useState<string>(
     initialProjectId || "default"
@@ -2733,6 +2736,17 @@ export default function WorkspaceLayout({
       setSelectedPdfId(mappedPdf.id);
     }
 
+    // Client-side instant verification cache (0 API calls & 0 Gemini tokens on repeat clicks!)
+    const clientVerifyCacheKey = `${mappedPdf?.id ?? "none"}|${keyToVerify.toLowerCase()}|${citation.sentence
+      .trim()
+      .toLowerCase()}`;
+    const cachedVerify = verificationCacheRef.current.get(clientVerifyCacheKey);
+    if (cachedVerify) {
+      setVerification(cachedVerify);
+      setIsVerifying(false);
+      return;
+    }
+
     const isCloudMode = process.env.NEXT_PUBLIC_APP_MODE === "cloud";
 
     try {
@@ -2788,6 +2802,11 @@ export default function WorkspaceLayout({
       }
 
       const result: CitationVerifyResponse = await response.json();
+      if (verificationCacheRef.current.size >= 100) {
+        const oldest = verificationCacheRef.current.keys().next().value;
+        if (oldest) verificationCacheRef.current.delete(oldest);
+      }
+      verificationCacheRef.current.set(clientVerifyCacheKey, result);
       setVerification(result);
 
       const foundInList = referencePdfs.find(
