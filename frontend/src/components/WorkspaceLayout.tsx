@@ -2929,6 +2929,9 @@ export default function WorkspaceLayout({
           file={activeEditorFile}
           openTabs={openTabs}
           bibEntries={bibEntries}
+          projectImages={latexFiles.filter(
+            (f) => f.kind === "image" || f.kind === "asset-pdf"
+          )}
           theme={theme}
           editorPaperMode={editorPaperMode}
           targetNavigation={targetNavigation}

@@ -1,8 +1,9 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import Editor, { OnMount } from "@monaco-editor/react";
 import type * as Monaco from "monaco-editor";
+import VisualLatexEditor from "@/components/Editor/VisualLatexEditor";
 import {
   Bold,
   BookOpen,
@@ -66,6 +67,7 @@ interface LatexEditorProps {
   file: ProjectFile | null;
   openTabs: ProjectFile[];
   bibEntries: BibEntrySummary[];
+  projectImages?: ProjectFile[];
   theme: ThemeMode;
   editorPaperMode?: "light" | "dark";
   targetNavigation?: EditorJumpLocation | null;
@@ -85,71 +87,11 @@ interface LatexEditorProps {
   onVerifyCitation: (citation: DetectedCitation, chosenKey?: string) => void;
 }
 
-function renderInlineLatexVisual(
-  line: string,
-  onClickCite: (key: string) => void
-): React.ReactNode {
-  const parts = line.split(
-    /(\\textbf\{[^}]*\}|\\textit\{[^}]*\}|\\emph\{[^}]*\}|\\cite[a-z]*\*?(?:\[[^\]]*\])?\{[^}]*\}|\$[^$]+\$)/g
-  );
-  return parts.map((part, idx) => {
-    if (!part) return null;
-    const boldM = /^\\textbf\{([^}]*)\}$/.exec(part);
-    if (boldM) {
-      return (
-        <strong key={idx} className="font-semibold text-slate-900">
-          {boldM[1]}
-        </strong>
-      );
-    }
-    const italicM = /^\\(?:textit|emph)\{([^}]*)\}$/.exec(part);
-    if (italicM) {
-      return (
-        <em key={idx} className="italic text-slate-800">
-          {italicM[1]}
-        </em>
-      );
-    }
-    const citeM = /^\\cite[a-z]*\*?(?:\[[^\]]*\])?\{([^}]*)\}$/.exec(part);
-    if (citeM) {
-      const keys = citeM[1]
-        .split(",")
-        .map((k) => k.trim())
-        .filter(Boolean);
-      return (
-        <span key={idx} className="inline-flex items-center gap-1 mx-0.5">
-          {keys.map((k) => (
-            <button
-              key={k}
-              type="button"
-              onClick={() => onClickCite(k)}
-              title={`Klik untuk melacak sitasi ${k} di PDF sumber`}
-              className="inline-flex items-center gap-0.5 rounded bg-amber-100 border border-amber-300 px-1.5 py-0.2 font-mono text-[11px] font-semibold text-amber-800 hover:bg-amber-200 transition"
-            >
-              [{k}]
-            </button>
-          ))}
-        </span>
-      );
-    }
-    if (part.startsWith("$") && part.endsWith("$")) {
-      return (
-        <code
-          key={idx}
-          className="rounded bg-teal-50 px-1 py-0.5 font-mono text-[12px] text-teal-800"
-        >
-          {part.slice(1, -1)}
-        </code>
-      );
-    }
-    return <React.Fragment key={idx}>{part}</React.Fragment>;
-  });
-}
-
 export default function LatexEditor({
   file,
   openTabs,
   bibEntries,
+  projectImages = [],
   theme,
   editorPaperMode = "light",
   targetNavigation,
@@ -216,9 +158,23 @@ export default function LatexEditor({
     }
   };
 
-  // Run formatting / insertion command directly inside Monaco
+  // Run formatting / insertion command directly inside Monaco (or Visual mode)
   const runEditorCommand = useCallback(
     (type: EditorCommandType, payloadText?: string) => {
+      if (type === "insert_text" && payloadText && viewMode === "visual" && file) {
+        const cur = file.content ?? "";
+        const bibMatch = /\\(?:bibliographystyle|bibliography|printbibliography|end\{document\})/.exec(
+          cur
+        );
+        const nextContent = bibMatch
+          ? `${cur.slice(0, bibMatch.index).trimEnd()}\n\n${payloadText}\n\n${cur.slice(
+              bibMatch.index
+            )}`
+          : `${cur.trimEnd()}\n\n${payloadText}\n`;
+        onChangeContent(file.id, nextContent);
+        return;
+      }
+
       if (viewMode === "visual") {
         setViewMode("code");
       }
@@ -364,7 +320,7 @@ export default function LatexEditor({
           break;
       }
     },
-    [viewMode]
+    [viewMode, file, onChangeContent]
   );
 
   // Execute external commands sent from top header menu bar, icon rail, or PDF paraphrase
@@ -666,87 +622,6 @@ export default function LatexEditor({
         ""
       )}}\n\\end{figure}`
     : "";
-
-  // Visual Preview Parser for Overleaf-style "Visual" mode
-  const visualBlocks = useMemo(() => {
-    if (viewMode !== "visual" || !file?.content) return [];
-    const raw = file.content;
-    const bodyMatch = /\\begin\{document\}([\s\S]*?)\\end\{document\}/.exec(
-      raw
-    );
-    const body = bodyMatch ? bodyMatch[1] : raw;
-    const titleMatch = /\\title\{([^}]+)\}/.exec(raw);
-    const authorMatch = /\\author\{([^}]+)\}/.exec(raw);
-
-    const blocks: Array<{
-      type: "title" | "author" | "h1" | "h2" | "h3" | "p" | "item";
-      text: string;
-      lineNumber: number;
-    }> = [];
-
-    if (titleMatch) {
-      blocks.push({ type: "title", text: titleMatch[1], lineNumber: 1 });
-    }
-    if (authorMatch) {
-      blocks.push({ type: "author", text: authorMatch[1], lineNumber: 1 });
-    }
-
-    const lines = body.split(/\r?\n/);
-    let paragraphBuf: string[] = [];
-    let paragraphStart = 1;
-
-    const flushPara = () => {
-      const joined = paragraphBuf.join(" ").trim();
-      if (joined) {
-        blocks.push({ type: "p", text: joined, lineNumber: paragraphStart });
-      }
-      paragraphBuf = [];
-    };
-
-    lines.forEach((rawLine, idx) => {
-      const line = rawLine.trim();
-      if (!line || line.startsWith("%")) {
-        flushPara();
-        return;
-      }
-      if (
-        /^\\(maketitle|newpage|clearpage|tableofcontents|bibliographystyle|bibliography|begin\{|end\{|centering|label\{|addcontentsline)/.test(
-          line
-        )
-      ) {
-        flushPara();
-        return;
-      }
-      const sec = /^\\section\*?(?:\[[^\]]*\])?\{(.+)\}/.exec(line);
-      if (sec) {
-        flushPara();
-        blocks.push({ type: "h1", text: sec[1], lineNumber: idx + 1 });
-        return;
-      }
-      const subsec = /^\\subsection\*?(?:\[[^\]]*\])?\{(.+)\}/.exec(line);
-      if (subsec) {
-        flushPara();
-        blocks.push({ type: "h2", text: subsec[1], lineNumber: idx + 1 });
-        return;
-      }
-      const subsub = /^\\subsubsection\*?(?:\[[^\]]*\])?\{(.+)\}/.exec(line);
-      if (subsub) {
-        flushPara();
-        blocks.push({ type: "h3", text: subsub[1], lineNumber: idx + 1 });
-        return;
-      }
-      const itemM = /^\\item\s+(.+)/.exec(line);
-      if (itemM) {
-        flushPara();
-        blocks.push({ type: "item", text: itemM[1], lineNumber: idx + 1 });
-        return;
-      }
-      if (paragraphBuf.length === 0) paragraphStart = idx + 1;
-      paragraphBuf.push(line);
-    });
-    flushPara();
-    return blocks;
-  }, [viewMode, file?.content]);
 
   return (
     <section className="relative flex h-full w-full flex-col bg-panel text-main">
@@ -1112,115 +987,15 @@ export default function LatexEditor({
           </div>
         </div>
       ) : viewMode === "visual" && file.kind === "tex" ? (
-        <div className="flex-1 overflow-y-auto bg-white text-slate-800 px-8 py-7">
-          <div className="mx-auto max-w-2xl space-y-4">
-            <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
-              <span>
-                Mode pratinjau <strong>Visual</strong> — klik sitasi{" "}
-                <code>[key]</code> untuk cek AI, atau beralih ke{" "}
-                <strong>Code</strong> untuk mengedit sumber LaTeX.
-              </span>
-              <button
-                type="button"
-                onClick={() => setViewMode("code")}
-                className="shrink-0 rounded bg-[#1f8a4c] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#19733f]"
-              >
-                Edit Code
-              </button>
-            </div>
-
-            {visualBlocks.length === 0 ? (
-              <p className="text-sm text-slate-400 italic py-10 text-center">
-                Belum ada konten dokumen untuk ditampilkan dalam mode Visual.
-              </p>
-            ) : (
-              visualBlocks.map((b, i) => {
-                const handleVisualCiteClick = (key: string) => {
-                  onVerifyCitation(
-                    {
-                      sentence: b.text,
-                      citationKeys: [key],
-                      activeKey: key,
-                      startOffset: 0,
-                      endOffset: b.text.length,
-                      lineNumber: b.lineNumber,
-                    },
-                    key
-                  );
-                };
-
-                if (b.type === "title") {
-                  return (
-                    <h1
-                      key={i}
-                      className="text-2xl font-bold text-slate-900 text-center pt-2"
-                    >
-                      {b.text}
-                    </h1>
-                  );
-                }
-                if (b.type === "author") {
-                  return (
-                    <p
-                      key={i}
-                      className="text-sm text-slate-600 text-center pb-3 border-b border-slate-200"
-                    >
-                      {b.text}
-                    </p>
-                  );
-                }
-                if (b.type === "h1") {
-                  return (
-                    <h2
-                      key={i}
-                      className="text-lg font-bold text-slate-900 pt-3"
-                    >
-                      {renderInlineLatexVisual(b.text, handleVisualCiteClick)}
-                    </h2>
-                  );
-                }
-                if (b.type === "h2") {
-                  return (
-                    <h3
-                      key={i}
-                      className="text-base font-semibold text-slate-800 pt-2"
-                    >
-                      {renderInlineLatexVisual(b.text, handleVisualCiteClick)}
-                    </h3>
-                  );
-                }
-                if (b.type === "h3") {
-                  return (
-                    <h4
-                      key={i}
-                      className="text-sm font-semibold text-slate-700 pt-1"
-                    >
-                      {renderInlineLatexVisual(b.text, handleVisualCiteClick)}
-                    </h4>
-                  );
-                }
-                if (b.type === "item") {
-                  return (
-                    <div
-                      key={i}
-                      className="flex items-start gap-2 pl-4 text-sm leading-relaxed text-slate-700"
-                    >
-                      <span className="mt-1.5 h-1.5 w-1.5 rounded-full bg-slate-500 shrink-0" />
-                      <span>
-                        {renderInlineLatexVisual(b.text, handleVisualCiteClick)}
-                      </span>
-                    </div>
-                  );
-                }
-                return (
-                  <p key={i} className="text-sm leading-relaxed text-slate-700">
-                    {renderInlineLatexVisual(b.text, handleVisualCiteClick)}
-                  </p>
-                );
-              })
-            )}
-          </div>
-        </div>
+        <VisualLatexEditor
+          file={file}
+          bibEntries={bibEntries}
+          projectImages={projectImages}
+          theme={theme}
+          onChangeContent={onChangeContent}
+          onVerifyCitation={onVerifyCitation}
+          onSwitchToCode={() => setViewMode("code")}
+        />
       ) : (
         <div ref={editorContainerRef} className="relative flex-1 min-h-0">
           <Editor
