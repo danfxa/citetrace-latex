@@ -269,6 +269,15 @@ async function saveSupabaseProjectState(
   });
 
   // 2. Build rows for `project_files` (namespace file id with projectId to avoid PK collisions across projects)
+  const existingRows = (await supabaseFetch("project_files", {
+    query: `project_id=eq.${encodeURIComponent(projectId)}&select=id,storage_key`,
+  })) as Array<{ id: string; storage_key?: string | null }>;
+
+  const existingStorageById = new Map<string, string | null>();
+  for (const r of existingRows ?? []) {
+    existingStorageById.set(r.id, r.storage_key ?? null);
+  }
+
   const allRows: Array<Record<string, unknown>> = [];
   const keepIds = new Set<string>();
 
@@ -276,6 +285,12 @@ async function saveSupabaseProjectState(
     // Prefix id with projectId only if it's a generic default id so different projects don't collide
     const dbFileId = f.id.includes("__") ? f.id : `${projectId}__${f.id}`;
     keepIds.add(dbFileId);
+    const resolvedStorageKey =
+      f.assetUrl === "__KEEP_EXISTING__"
+        ? existingStorageById.get(dbFileId) ?? null
+        : f.assetUrl && !f.assetUrl.startsWith("blob:")
+        ? f.assetUrl
+        : null;
     allRows.push({
       id: dbFileId,
       project_id: projectId,
@@ -283,7 +298,7 @@ async function saveSupabaseProjectState(
       kind: f.kind,
       folder: f.folder ?? null,
       content: typeof f.content === "string" ? f.content : null,
-      storage_key: f.assetUrl && !f.assetUrl.startsWith("blob:") ? f.assetUrl : null,
+      storage_key: resolvedStorageKey,
       citation_key: null,
       size_bytes: f.sizeBytes ?? (f.content ? Buffer.byteLength(f.content, "utf-8") : 0),
       updated_at: nowIso,
@@ -293,6 +308,12 @@ async function saveSupabaseProjectState(
   for (const p of body.referencePdfs ?? []) {
     const dbFileId = p.id.includes("__") ? p.id : `${projectId}__${p.id}`;
     keepIds.add(dbFileId);
+    const resolvedPdfKey =
+      p.pdfUrl === "__KEEP_EXISTING__"
+        ? existingStorageById.get(dbFileId) ?? null
+        : p.pdfUrl && !p.pdfUrl.startsWith("blob:")
+        ? p.pdfUrl
+        : null;
     allRows.push({
       id: dbFileId,
       project_id: projectId,
@@ -300,7 +321,7 @@ async function saveSupabaseProjectState(
       kind: "pdf",
       folder: p.folder ?? null,
       content: null,
-      storage_key: p.pdfUrl && !p.pdfUrl.startsWith("blob:") ? p.pdfUrl : null,
+      storage_key: resolvedPdfKey,
       citation_key: p.citationKey ?? null,
       size_bytes: p.sizeBytes ?? 0,
       updated_at: nowIso,
@@ -317,10 +338,6 @@ async function saveSupabaseProjectState(
   }
 
   // Delete any files that were removed from this project
-  const existingRows = (await supabaseFetch("project_files", {
-    query: `project_id=eq.${encodeURIComponent(projectId)}&select=id`,
-  })) as Array<{ id: string }>;
-
   const staleIds = (existingRows ?? [])
     .map((r) => r.id)
     .filter((id) => !keepIds.has(id));
@@ -578,15 +595,79 @@ export async function POST(req: NextRequest) {
   const sessionUser = getSessionUserFromRequest(req);
   const clientUserId = extractClientUserId(req);
   const body = (await req.json()) as PersistedWorkspaceState & {
-    action?: "create" | "rename" | "delete";
+    action?: "create" | "rename" | "delete" | "upsert_files";
     targetProjectId?: string;
     newName?: string;
     ownerName?: string;
+    files?: Array<Omit<ProjectFile, "rawFile">>;
   };
 
   // 1. Cloud Mode: Supabase PostgreSQL (strictly isolated per user)
   if (isSupabaseEnabled()) {
     try {
+      if (
+        body.action === "upsert_files" &&
+        body.projectId &&
+        Array.isArray(body.files)
+      ) {
+        const safeId = sanitizeProjectId(body.projectId);
+        const authorizedIds = clientUserId
+          ? await getAuthorizedProjectIdsForUser(clientUserId)
+          : new Set<string>();
+        if (
+          !authorizedIds.has(safeId) &&
+          !(clientUserId && safeId.startsWith(`proj_${clientUserId}_`))
+        ) {
+          return NextResponse.json(
+            { error: "Anda tidak memiliki izin mengunggah file ke proyek ini." },
+            { status: 403 }
+          );
+        }
+
+        const nowIso = new Date().toISOString();
+        const rows = body.files.map((f) => {
+          const dbFileId = f.id.includes("__") ? f.id : `${safeId}__${f.id}`;
+          if (f.kind === "pdf") {
+            return {
+              id: dbFileId,
+              project_id: safeId,
+              name: f.name,
+              kind: "pdf",
+              folder: f.folder ?? null,
+              content: null,
+              storage_key:
+                f.pdfUrl && !f.pdfUrl.startsWith("blob:") ? f.pdfUrl : null,
+              citation_key: f.citationKey ?? null,
+              size_bytes: f.sizeBytes ?? 0,
+              updated_at: nowIso,
+            };
+          }
+          return {
+            id: dbFileId,
+            project_id: safeId,
+            name: f.name,
+            kind: f.kind,
+            folder: f.folder ?? null,
+            content: typeof f.content === "string" ? f.content : null,
+            storage_key:
+              f.assetUrl && !f.assetUrl.startsWith("blob:") ? f.assetUrl : null,
+            citation_key: null,
+            size_bytes:
+              f.sizeBytes ??
+              (f.content ? Buffer.byteLength(f.content, "utf-8") : 0),
+            updated_at: nowIso,
+          };
+        });
+
+        if (rows.length > 0) {
+          await supabaseFetch("project_files", {
+            method: "POST",
+            prefer: "resolution=merge-duplicates",
+            body: rows,
+          });
+        }
+        return NextResponse.json({ ok: true, uploadedCount: rows.length });
+      }
       if (body.action === "rename" && body.targetProjectId && body.newName) {
         const safeId = sanitizeProjectId(body.targetProjectId);
         const authorizedIds = clientUserId
@@ -696,6 +777,52 @@ export async function POST(req: NextRequest) {
 
   const index = await loadProjectsIndex(clientUserId);
 
+  if (
+    body.action === "upsert_files" &&
+    body.projectId &&
+    Array.isArray(body.files)
+  ) {
+    const safeId = sanitizeProjectId(body.projectId);
+    const stateFile = getStateFilePath(safeId);
+    try {
+      const raw = await readFile(stateFile, "utf-8");
+      const current = JSON.parse(raw) as PersistedWorkspaceState;
+      const latexMap = new Map(
+        (current.latexFiles ?? []).map((f) => [f.id, f])
+      );
+      const pdfMap = new Map(
+        (current.referencePdfs ?? []).map((f) => [f.id, f])
+      );
+      const latexFolders = new Set(current.latexFolders ?? []);
+      const pdfFolders = new Set(current.pdfFolders ?? []);
+
+      for (const f of body.files) {
+        if (f.kind === "pdf") {
+          pdfMap.set(f.id, f);
+          if (f.folder) pdfFolders.add(f.folder);
+        } else {
+          latexMap.set(f.id, f);
+          if (f.folder) latexFolders.add(f.folder);
+        }
+      }
+
+      const updated: PersistedWorkspaceState = {
+        ...current,
+        latexFiles: Array.from(latexMap.values()),
+        latexFolders: Array.from(latexFolders).sort(),
+        referencePdfs: Array.from(pdfMap.values()),
+        pdfFolders: Array.from(pdfFolders).sort(),
+      };
+      await writeFile(stateFile, JSON.stringify(updated), "utf-8");
+      return NextResponse.json({ ok: true, uploadedCount: body.files.length });
+    } catch {
+      return NextResponse.json(
+        { error: "Proyek tidak ditemukan untuk menambahkan file." },
+        { status: 404 }
+      );
+    }
+  }
+
   if (body.action === "rename" && body.targetProjectId && body.newName) {
     const safeId = sanitizeProjectId(body.targetProjectId);
     const cleanedName = body.newName.trim();
@@ -751,10 +878,28 @@ export async function POST(req: NextRequest) {
     index.projects.find((p) => p.id === targetId)?.name ||
     "Proyek Baru";
 
+  let existingLocalAssets = new Map<string, string | undefined>();
+  try {
+    const prevRaw = await readFile(stateFile, "utf-8");
+    const prevState = JSON.parse(prevRaw) as PersistedWorkspaceState;
+    for (const f of prevState.latexFiles ?? []) {
+      if (f.assetUrl) existingLocalAssets.set(f.id, f.assetUrl);
+    }
+  } catch {
+    // New project file
+  }
+
   const sanitizedState: PersistedWorkspaceState = {
     ...body,
     projectId: targetId,
     projectName,
+    latexFiles: (body.latexFiles ?? []).map((f) => ({
+      ...f,
+      assetUrl:
+        f.assetUrl === "__KEEP_EXISTING__"
+          ? existingLocalAssets.get(f.id)
+          : f.assetUrl,
+    })),
     referencePdfs: (body.referencePdfs ?? []).map((pdf) => ({
       id: pdf.id,
       name: pdf.name,

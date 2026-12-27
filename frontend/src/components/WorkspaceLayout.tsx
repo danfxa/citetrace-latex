@@ -45,6 +45,7 @@ import {
   parseBibEntries,
 } from "@/lib/citationParser";
 import { extractPdfSentencesFromUrl } from "@/lib/pdfClientExtractor";
+import { uploadProjectFolderChunked } from "@/lib/projectFolderUploader";
 import { createZipBlob, ZipEntryInput } from "@/lib/zipBuilder";
 import {
   AuthUser,
@@ -199,6 +200,7 @@ export default function WorkspaceLayout({
   const [isSavingState, setIsSavingState] = useState(false);
   const isSwitchingProjectRef = useRef(false);
   const dirtyLatexFileIdsRef = useRef<Set<string>>(new Set());
+  const persistedAssetIdsRef = useRef<Set<string>>(new Set());
 
   const [activeProjectId, setActiveProjectId] = useState<string>(
     initialProjectId || "default"
@@ -418,6 +420,17 @@ export default function WorkspaceLayout({
       setVerificationError(null);
 
       if (st) {
+        const loadedPersistedAssets = new Set<string>();
+        for (const f of st.latexFiles ?? []) {
+          if (
+            (f.kind === "image" || f.kind === "asset-pdf") &&
+            f.assetUrl &&
+            !f.assetUrl.startsWith("blob:")
+          ) {
+            loadedPersistedAssets.add(f.id);
+          }
+        }
+        persistedAssetIdsRef.current = loadedPersistedAssets;
         setProjectFolderPath(st.projectFolderPath ?? null);
         setPdfFolderPath(st.pdfFolderPath ?? null);
         setIsDiskSyncing(false);
@@ -518,12 +531,27 @@ export default function WorkspaceLayout({
       if (isSwitchingProjectRef.current) return;
       setIsSavingState(true);
       try {
+        const newlySentAssetIds: string[] = [];
+        const optimizedLatexFiles = latexFiles.map(({ rawFile: _r, ...rest }) => {
+          if (
+            (rest.kind === "image" || rest.kind === "asset-pdf") &&
+            rest.assetUrl &&
+            rest.assetUrl.startsWith("data:")
+          ) {
+            if (persistedAssetIdsRef.current.has(rest.id)) {
+              return { ...rest, assetUrl: "__KEEP_EXISTING__" };
+            }
+            newlySentAssetIds.push(rest.id);
+          }
+          return rest;
+        });
+
         const payload: PersistedWorkspaceState = {
           projectId: activeProjectId,
           projectName: activeProjectName,
           projectFolderPath,
           pdfFolderPath,
-          latexFiles: latexFiles.map(({ rawFile: _r, ...rest }) => rest),
+          latexFiles: optimizedLatexFiles,
           latexFolders,
           referencePdfs: referencePdfs.map(({ rawFile: _raw, ...rest }) => rest),
           pdfFolders,
@@ -546,6 +574,9 @@ export default function WorkspaceLayout({
           }),
         });
         if (res.ok) {
+          newlySentAssetIds.forEach((id) =>
+            persistedAssetIdsRef.current.add(id)
+          );
           const saved = (await res.json()) as {
             projectId?: string;
             projects?: ProjectSummary[];
@@ -950,6 +981,33 @@ export default function WorkspaceLayout({
     const rawFiles = Array.from(fileList);
     if (rawFiles.length === 0) {
       isSwitchingProjectRef.current = false;
+      return;
+    }
+
+    const isCloudMode = process.env.NEXT_PUBLIC_APP_MODE === "cloud";
+    if (isCloudMode) {
+      try {
+        const result = await uploadProjectFolderChunked({
+          fileList,
+          userId: getOrCreateClientUserId(),
+          ownerName: currentUserName,
+          theme,
+        });
+        applyLoadedWorkspace(
+          result.projectId,
+          result.projectName,
+          result.projects ?? projectsList,
+          result.state
+        );
+      } catch (err) {
+        setCompileError(
+          err instanceof Error ? err.message : "Gagal mengunggah folder proyek."
+        );
+      } finally {
+        setTimeout(() => {
+          isSwitchingProjectRef.current = false;
+        }, 120);
+      }
       return;
     }
 

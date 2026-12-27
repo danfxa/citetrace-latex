@@ -55,6 +55,19 @@ export default function ProjectModal({
   const folderInputRef = useRef<HTMLInputElement>(null);
   const jsonInputRef = useRef<HTMLInputElement>(null);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const el = folderInputRef.current as
+      | (HTMLInputElement & { webkitdirectory?: boolean; directory?: boolean })
+      | null;
+    if (el) {
+      el.webkitdirectory = true;
+      el.directory = true;
+      el.setAttribute("webkitdirectory", "");
+      el.setAttribute("directory", "");
+    }
+  }, [isOpen]);
+
   const [activeTab, setActiveTab] = useState<"list" | "disk">("list");
   const [newProjectName, setNewProjectName] = useState("");
   const [showNewForm, setShowNewForm] = useState(false);
@@ -151,7 +164,10 @@ export default function ProjectModal({
         // @ts-expect-error webkitdirectory is standard across Chromium/Safari/Firefox
         webkitdirectory=""
         directory=""
-        className="hidden"
+        className="sr-only"
+        onClick={(e) => {
+          e.currentTarget.value = "";
+        }}
         onChange={(e) => {
           if (e.target.files && e.target.files.length > 0) {
             onImportLocalFolder(e.target.files);

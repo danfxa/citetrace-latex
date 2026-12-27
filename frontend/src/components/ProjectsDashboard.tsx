@@ -35,12 +35,12 @@ import {
 } from "lucide-react";
 import {
   AuthUser,
-  FileKind,
   PersistedWorkspaceState,
   ProjectFile,
   ProjectSummary,
   ThemeMode,
 } from "@/types/project";
+import { uploadProjectFolderChunked } from "@/lib/projectFolderUploader";
 
 type DashboardNav =
   | "all"
@@ -63,35 +63,6 @@ interface ProjectsDashboardProps {
   onChangeTheme: (theme: ThemeMode) => void;
   onOpenProject: (projectId: string) => void;
   onLogout: () => Promise<void>;
-}
-
-const IMAGE_EXTENSIONS = [
-  ".png",
-  ".jpg",
-  ".jpeg",
-  ".gif",
-  ".webp",
-  ".svg",
-  ".eps",
-];
-
-function classifyUploadedFileKind(filename: string): FileKind | null {
-  const lower = filename.toLowerCase();
-  if (lower.endsWith(".tex")) return "tex";
-  if (lower.endsWith(".bib")) return "bib";
-  if (lower.endsWith(".sty") || lower.endsWith(".cls")) return "sty";
-  if (IMAGE_EXTENSIONS.some((ext) => lower.endsWith(ext))) return "image";
-  if (lower.endsWith(".pdf")) return "asset-pdf";
-  return null;
-}
-
-function readFileAsDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ""));
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(file);
-  });
 }
 
 function formatRelativeTime(isoString: string): string {
@@ -185,6 +156,7 @@ export default function ProjectsDashboard({
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
   const [newProjectTitle, setNewProjectTitle] = useState("");
   const [isCreating, setIsCreating] = useState(false);
+  const [uploadStatus, setUploadStatus] = useState<string | null>(null);
 
   const [isJoinModalOpen, setIsJoinModalOpen] = useState(false);
   const [joinToken, setJoinToken] = useState("");
@@ -204,6 +176,19 @@ export default function ProjectsDashboard({
   const jsonInputRef = useRef<HTMLInputElement>(null);
   const newMenuRef = useRef<HTMLDivElement>(null);
   const userMenuRef = useRef<HTMLDivElement>(null);
+
+  // Ensure webkitdirectory DOM attribute & property are reliably set across Chrome/Safari/Firefox
+  useEffect(() => {
+    const el = folderInputRef.current as
+      | (HTMLInputElement & { webkitdirectory?: boolean; directory?: boolean })
+      | null;
+    if (el) {
+      el.webkitdirectory = true;
+      el.directory = true;
+      el.setAttribute("webkitdirectory", "");
+      el.setAttribute("directory", "");
+    }
+  }, []);
 
   // Load per-user dashboard organization prefs (archive, trash, tags)
   useEffect(() => {
@@ -432,118 +417,29 @@ export default function ProjectsDashboard({
 
     setIsCreating(true);
     setErrorMsg(null);
+    setUploadStatus("Menyiapkan folder proyek...");
     try {
-      const files = Array.from(fileList);
-      const firstRel =
-        (files[0] as File & { webkitRelativePath?: string })
-          .webkitRelativePath || files[0].name;
-      const rootFolderName = firstRel.includes("/")
-        ? firstRel.split("/")[0]
-        : "Proyek Unggahan";
-
-      const importedLatex: Array<Omit<ProjectFile, "rawFile">> = [];
-      const foldersSet = new Set<string>();
-
-      for (let i = 0; i < files.length; i++) {
-        const f = files[i];
-        const kind = classifyUploadedFileKind(f.name);
-        if (!kind) continue;
-
-        const rel =
-          (f as File & { webkitRelativePath?: string }).webkitRelativePath ||
-          f.name;
-        const parts = rel.split("/").filter(Boolean);
-        // Strip top-level folder name so internal subfolders stay intact
-        const subParts = parts.length > 1 ? parts.slice(1, -1) : [];
-        const folder = subParts.length > 0 ? subParts.join("/") : undefined;
-        if (folder) foldersSet.add(folder);
-
-        const id = `file-${Date.now()}-${i}-${f.name.replace(/[^a-zA-Z0-9]/g, "")}`;
-
-        if (kind === "tex" || kind === "bib" || kind === "sty") {
-          const content = await f.text();
-          importedLatex.push({
-            id,
-            name: f.name,
-            kind,
-            folder,
-            content,
-            sizeBytes: f.size,
-          });
-        } else if (kind === "image" && f.size <= 1.5 * 1024 * 1024) {
-          const dataUrl = await readFileAsDataUrl(f);
-          importedLatex.push({
-            id,
-            name: f.name,
-            kind,
-            folder,
-            assetUrl: dataUrl,
-            sizeBytes: f.size,
-          });
-        }
-      }
-
-      if (importedLatex.length === 0) {
-        setErrorMsg(
-          "Tidak ditemukan file .tex, .bib, .sty, atau gambar pada folder yang dipilih."
-        );
-        return;
-      }
-
-      const mainTex =
-        importedLatex.find(
-          (f) => f.kind === "tex" && f.name.toLowerCase() === "main.tex"
-        ) ??
-        importedLatex.find(
-          (f) => f.kind === "tex" && (f.content || "").includes("\\begin{document}")
-        ) ??
-        importedLatex.find((f) => f.kind === "tex") ??
-        importedLatex[0];
-
-      const safeUid = user.id.replace(/[^a-zA-Z0-9_-]/g, "");
-      const newId = `proj_${safeUid}_${Date.now()}`;
-
-      const payload: PersistedWorkspaceState & { ownerName: string } = {
-        projectId: newId,
-        projectName: rootFolderName,
-        projectFolderPath: null,
-        pdfFolderPath: null,
-        latexFiles: importedLatex,
-        latexFolders: Array.from(foldersSet).sort(),
-        referencePdfs: [],
-        pdfFolders: [],
-        openTabIds: importedLatex
-          .filter((f) => f.kind === "tex" || f.kind === "bib")
-          .slice(0, 5)
-          .map((f) => f.id),
-        activeEditorFileId: mainTex.id,
-        lastActiveTexId: mainTex.id,
-        mainDocumentFileId: mainTex.id,
-        selectedPdfId: null,
-        theme,
-        paneOrder: ["sidebar", "editor", "viewer"],
-        paneWidths: { sidebar: 21, editor: 41, viewer: 38 },
-        splitRatio: 50,
+      const result = await uploadProjectFolderChunked({
+        fileList,
+        userId: user.id,
         ownerName: user.name,
-      };
-
-      const res = await fetch("/api/workspace", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-citetrace-user-id": user.id,
-        },
-        body: JSON.stringify(payload),
+        theme,
+        onProgress: (msg) => setUploadStatus(msg),
       });
-      if (!res.ok) throw new Error("Gagal menyimpan proyek dari folder.");
 
-      onOpenProject(newId);
+      if (result.skippedLargeCount > 0) {
+        setNoticeMsg(
+          `Folder "${result.projectName}" berhasil diunggah (${result.skippedLargeCount} file berukuran sangat besar dilewati).`
+        );
+      }
+      onOpenProject(result.projectId);
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : "Gagal mengunggah folder proyek."
       );
     } finally {
       setIsCreating(false);
+      setUploadStatus(null);
       e.target.value = "";
     }
   };
@@ -827,7 +723,7 @@ export default function ProjectsDashboard({
           : "bg-[#f5f3ec] text-[#1f2937]"
       }`}
     >
-      {/* Hidden File Inputs for Folder & JSON Upload */}
+      {/* Hidden File Inputs for Folder & JSON Upload (sr-only for reliable Safari/Chrome gesture trigger) */}
       <input
         ref={folderInputRef}
         type="file"
@@ -835,15 +731,18 @@ export default function ProjectsDashboard({
         // @ts-expect-error webkitdirectory is standard in Chromium/WebKit browsers
         webkitdirectory=""
         directory=""
+        onClick={(e) => {
+          e.currentTarget.value = "";
+        }}
         onChange={handleUploadProjectFolder}
-        className="hidden"
+        className="sr-only"
       />
       <input
         ref={jsonInputRef}
         type="file"
         accept=".json,application/json"
         onChange={handleImportJsonBackup}
-        className="hidden"
+        className="sr-only"
       />
 
       {/* LEFT SIDEBAR (Overleaf style) */}
@@ -1454,8 +1353,8 @@ export default function ProjectsDashboard({
                       <button
                         type="button"
                         onClick={() => {
-                          setIsNewMenuOpen(false);
                           folderInputRef.current?.click();
+                          setIsNewMenuOpen(false);
                         }}
                         className={`w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-xs font-medium text-left transition ${
                           isDark ? "hover:bg-[#242e3b]" : "hover:bg-[#f1efe7]"
@@ -1520,7 +1419,13 @@ export default function ProjectsDashboard({
               </div>
             </div>
 
-            {/* Notices / Errors */}
+            {/* Notices / Errors / Upload Progress */}
+            {uploadStatus && (
+              <div className="mb-4 flex items-center gap-2.5 rounded-lg border border-[#239b56]/40 bg-[#239b56]/10 px-4 py-2.5 text-xs font-medium text-[#27b863]">
+                <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                <span>{uploadStatus}</span>
+              </div>
+            )}
             {errorMsg && (
               <div className="mb-4 flex items-center justify-between rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-2.5 text-xs text-red-400">
                 <span>{errorMsg}</span>
