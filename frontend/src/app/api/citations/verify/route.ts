@@ -1,7 +1,7 @@
 import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { BoundingBox, CandidateMatch } from "@/types/project";
-import { callGeminiFlashJson as callSharedGeminiFlashJson } from "@/lib/geminiModels";
+import { callGeminiFlashJson } from "@/lib/geminiModels";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -25,7 +25,7 @@ interface VerifyPayload {
 }
 
 // ============================================================================
-// Multi-Layer LRU Caches (0 tokens / 0 API requests on repeat checks)
+// Result Cache (0 API requests & 0 tokens on repeat checks)
 // ============================================================================
 
 const RESULT_CACHE_MAX = 150;
@@ -33,14 +33,6 @@ const RESULT_CACHE_TTL_MS = 30 * 60 * 1000;
 const verifyResultCache = new Map<
   string,
   { expiresAt: number; payload: Record<string, unknown>; engine: string }
->();
-
-const SENTENCE_EMBED_CACHE_MAX = 600;
-const sentenceEmbeddingCache = new Map<string, number[]>();
-
-const queryExpansionCache = new Map<
-  string,
-  { translatedClaim: string; keywords: string[] }
 >();
 
 function getCachedResult(key: string) {
@@ -71,23 +63,11 @@ function setCachedResult(
   });
 }
 
-function getSentenceHash(text: string): string {
-  return crypto.createHash("sha256").update(text).digest("hex").slice(0, 24);
-}
-
-function setCachedSentenceEmbedding(hash: string, vec: number[]) {
-  if (sentenceEmbeddingCache.size >= SENTENCE_EMBED_CACHE_MAX) {
-    const oldest = sentenceEmbeddingCache.keys().next().value;
-    if (oldest) sentenceEmbeddingCache.delete(oldest);
-  }
-  sentenceEmbeddingCache.set(hash, vec);
-}
-
 function clamp01(v: number): number {
   return Math.max(0, Math.min(1, v));
 }
 
-function truncateForPrompt(text: string, maxChars = 320): string {
+function truncateForPrompt(text: string, maxChars = 340): string {
   if (text.length <= maxChars) return text;
   const cut = text.slice(0, maxChars);
   const lastSpace = cut.lastIndexOf(" ");
@@ -120,7 +100,7 @@ function cleanLatexSentence(latexSentence: string): string {
 
 function isLikelyReferenceEntry(text: string): boolean {
   const trimmed = text.trim();
-  if (trimmed.length < 28) return true;
+  if (trimmed.length < 22) return true;
 
   if (/^\[\d{1,3}\]\s+[A-Z]/.test(trimmed)) return true;
   if (
@@ -245,7 +225,7 @@ function filterBodySentences(rawSentences: ClientSentenceSpan[]): {
 }
 
 // ============================================================================
-// Layer 2: Zero-Cost Local BM25 + Bigram Candidate Pre-Filter
+// Layer 2: Local BM25 Fallback (used ONLY if Gemini is unavailable or PDF is huge)
 // ============================================================================
 
 const STOPWORDS = new Set([
@@ -269,327 +249,231 @@ function tokenize(text: string): string[] {
     .filter((w) => w.length >= 2 && !STOPWORDS.has(w));
 }
 
-function makeBigrams(tokens: string[]): string[] {
-  const res: string[] = [];
-  for (let i = 0; i < tokens.length - 1; i++) {
-    res.push(`${tokens[i]}_${tokens[i + 1]}`);
-  }
-  return res;
-}
-
-function isLikelyIndonesian(text: string): boolean {
-  const hits =
-    text
-      .toLowerCase()
-      .match(
-        /\b(?:yang|dan|pada|untuk|dengan|dalam|adalah|sebagai|secara|karena|namun|merupakan|menggunakan|berdasarkan|menunjukkan|penelitian|metode|hasil|data|bahwa|sehingga|terhadap)\b/g
-      ) ?? [];
-  return hits.length >= 2;
-}
-
-function bm25ScoreSentences(queries: string[], sentences: string[]): number[] {
-  const validQueries = queries
-    .map((q) => {
-      const uni = tokenize(q);
-      return { unigrams: uni, bigrams: makeBigrams(uni) };
-    })
-    .filter((q) => q.unigrams.length > 0);
-
-  if (validQueries.length === 0) return sentences.map(() => 0);
+function bm25ScoreSentences(query: string, sentences: string[]): number[] {
+  const qTokens = Array.from(new Set(tokenize(query)));
+  if (qTokens.length === 0) return sentences.map(() => 0);
 
   const N = Math.max(sentences.length, 1);
   const docFreq = new Map<string, number>();
   const tokenizedDocs = sentences.map((s) => {
     const uni = tokenize(s);
-    const bi = makeBigrams(uni);
     for (const u of Array.from(new Set(uni))) {
       docFreq.set(u, (docFreq.get(u) ?? 0) + 1);
     }
-    for (const b of Array.from(new Set(bi))) {
-      docFreq.set(b, (docFreq.get(b) ?? 0) + 1);
-    }
-    return { uni, bi };
+    return uni;
   });
 
   const avgDl =
-    tokenizedDocs.reduce((acc, d) => acc + d.uni.length, 0) / N || 1;
+    tokenizedDocs.reduce((acc, d) => acc + d.length, 0) / N || 1;
   const k1 = 1.2;
   const b = 0.75;
-
   const idf = (term: string) => {
     const df = docFreq.get(term) ?? 0;
     return Math.log(1 + (N - df + 0.5) / (df + 0.5));
   };
 
-  return tokenizedDocs.map(({ uni, bi }) => {
+  return tokenizedDocs.map((uni) => {
     if (uni.length === 0) return 0;
-    const uniCounts = new Map<string, number>();
-    for (const t of uni) uniCounts.set(t, (uniCounts.get(t) ?? 0) + 1);
-    const biSet = new Set(bi);
+    const counts = new Map<string, number>();
+    for (const t of uni) counts.set(t, (counts.get(t) ?? 0) + 1);
 
-    let bestScore = 0;
-    for (const q of validQueries) {
-      let score = 0;
-      let maxPossible = 0;
-      const dlNorm = 1 - b + b * (uni.length / avgDl);
-
-      for (const t of Array.from(new Set(q.unigrams))) {
-        const termIdf = idf(t);
-        maxPossible += termIdf;
-        const tf = uniCounts.get(t) ?? 0;
-        if (tf > 0) {
-          score += termIdf * ((tf * (k1 + 1)) / (tf + k1 * dlNorm));
-        }
+    let score = 0;
+    let maxPossible = 0;
+    const dlNorm = 1 - b + b * (uni.length / avgDl);
+    for (const t of qTokens) {
+      const termIdf = idf(t);
+      maxPossible += termIdf;
+      const tf = counts.get(t) ?? 0;
+      if (tf > 0) {
+        score += termIdf * ((tf * (k1 + 1)) / (tf + k1 * dlNorm));
       }
-      let bigramBonus = 0;
-      for (const bg of Array.from(new Set(q.bigrams))) {
-        if (biSet.has(bg)) {
-          bigramBonus += idf(bg) * 0.45;
-        }
-      }
-      const normalized =
-        maxPossible > 0
-          ? clamp01((score + bigramBonus) / (maxPossible * 1.4))
-          : 0;
-      if (normalized > bestScore) bestScore = normalized;
     }
-    return bestScore;
+    return maxPossible > 0 ? clamp01(score / (maxPossible * 1.4)) : 0;
   });
 }
 
 // ============================================================================
-// Layer 3: Flash-First Zero-Embedding Verifier (Primary)
+// Layer 3: Full-Document 1-Shot Semantic Search via Gemini Flash (100% Recall!)
 // ============================================================================
 
-async function callGeminiFlashJson<T>(
-  prompt: string,
-  apiKey: string,
-  maxOutputTokens = 1024
-): Promise<{ data: T; modelUsed: string } | null> {
-  try {
-    return await callSharedGeminiFlashJson<T>({
-      prompt,
-      apiKey,
-      temperature: 0,
-      maxOutputTokens: Math.max(maxOutputTokens, 768),
-      timeoutMs: 16000,
-    });
-  } catch {
-    return null;
-  }
-}
-
-async function expandCrossLingualQuery(
-  cleanedQuery: string,
-  targetLang: "English" | "Indonesian",
-  apiKey: string
-): Promise<{ translatedClaim: string; keywords: string[] } | null> {
-  const cacheKey = `${targetLang}:${cleanedQuery.toLowerCase()}`;
-  const cached = queryExpansionCache.get(cacheKey);
-  if (cached) return cached;
-
-  const prompt = `Translate this academic claim to ${targetLang} and extract 6-8 search keywords as JSON {"t":"...","k":["..."]}.\nClaim: ${truncateForPrompt(cleanedQuery, 350)}`;
-
-  const res = await callGeminiFlashJson<{ t?: string; k?: string[] }>(
-    prompt,
-    apiKey,
-    180
-  );
-  if (!res?.data?.t) return null;
-
-  const expanded = {
-    translatedClaim: String(res.data.t).trim(),
-    keywords: Array.isArray(res.data.k)
-      ? res.data.k.map(String).slice(0, 10)
-      : [],
-  };
-
-  if (queryExpansionCache.size >= 100) {
-    const oldest = queryExpansionCache.keys().next().value;
-    if (oldest) queryExpansionCache.delete(oldest);
-  }
-  queryExpansionCache.set(cacheKey, expanded);
-  return expanded;
-}
-
-interface VerifiedCandidateJudgment {
-  index: number;
+interface FlashMatchResult {
+  startIdx: number;
+  endIdx: number;
   score: number;
   verdict: "strong" | "partial" | "weak";
   reason: string;
 }
 
-async function rerankAndVerifyWithFlash(
-  draftClaim: string,
-  candidates: Array<{ idx: number; page: number; text: string }>,
-  topK: number,
-  apiKey: string
-): Promise<{
-  judgments: VerifiedCandidateJudgment[];
-  modelUsed: string;
-} | null> {
-  const listText = candidates
-    .map((c, pos) => `[${pos}] p.${c.page}: ${truncateForPrompt(c.text, 320)}`)
+/**
+ * Searches a chunk of numbered PDF body sentences directly with Gemini Flash
+ * (NO BM25 bottleneck, NO embedding quota, works seamlessly across Indonesian↔English
+ * and heavy synonym paraphrases!).
+ */
+async function searchChunkWithGeminiFlash(params: {
+  draftClaim: string;
+  chunk: Array<{ origIdx: number; page: number; text: string }>;
+  topK: number;
+  apiKey: string;
+}): Promise<{ matches: FlashMatchResult[]; modelUsed: string } | null> {
+  const { draftClaim, chunk, topK, apiKey } = params;
+
+  const numberedPassages = chunk
+    .map(
+      (item, pos) =>
+        `[${pos}] (p.${item.page}) ${truncateForPrompt(item.text, 340)}`
+    )
     .join("\n");
 
-  const prompt = `Strict academic citation verifier. Match the manuscript claim against candidate PDF passages.
-Claim: ${truncateForPrompt(draftClaim, 400)}
+  const prompt = `You are a precision academic citation tracer.
+Find which exact sentence(s) in the numbered PDF body text below are the TRUE ORIGINAL SOURCE of the paraphrased manuscript claim.
 
-Passages:
-${listText}
+Manuscript claim (may be paraphrased heavily and/or translated between Indonesian and English):
+"""${truncateForPrompt(draftClaim, 550)}"""
 
-Score honestly by FACTUAL ENTAILMENT (not shared keywords!):
-0.80-0.98 "strong": directly states/paraphrases the claim.
-0.50-0.79 "partial": partially supports or related evidence.
-0.20-0.49 "weak": same broad topic only, does not state claim.
-0.00-0.19 "weak": unrelated or bibliography entry.
+Numbered PDF body sentences:
+${numberedPassages}
 
-Return JSON with ONLY the best ${Math.min(topK, candidates.length)} passages sorted best-first:
-{"results":[{"index":0,"score":0.85,"verdict":"strong","reason":"1 kalimat singkat Bahasa Indonesia"}]}`;
-
-  const res = await callGeminiFlashJson<{
-    results?: Array<{
-      index: number;
-      score: number;
-      verdict?: string;
-      reason?: string;
-    }>;
-  }>(prompt, apiKey, 420);
-
-  if (!res?.data?.results || !Array.isArray(res.data.results)) return null;
-
-  const seen = new Set<number>();
-  const judgments: VerifiedCandidateJudgment[] = [];
-  for (const r of res.data.results) {
-    if (
-      typeof r.index !== "number" ||
-      r.index < 0 ||
-      r.index >= candidates.length ||
-      typeof r.score !== "number" ||
-      seen.has(r.index)
-    ) {
-      continue;
+Instructions:
+1. Read ALL numbered sentences carefully. The claim may be a paraphrase or translation (Indonesian <-> English) of a single sentence [i] OR two adjacent sentences [i]..[i+1] on the same page.
+2. Rank strictly by FACTUAL & SEMANTIC EQUIVALENCE (which sentence(s) actually state the exact idea, mechanism, definition, or finding in the claim—NOT merely sharing a broad topic).
+3. Scoring rubric (BE HONEST AND CALIBRATED):
+   - 0.82 to 0.99 ("strong"): Exact source sentence or accurate paraphrase/translation of the claim.
+   - 0.50 to 0.81 ("partial"): Partially supports the claim or provides related context/evidence.
+   - 0.20 to 0.49 ("weak"): Same general topic only, does NOT state the specific claim.
+   - 0.00 to 0.19 ("weak"): Unrelated or bibliography/metadata.
+4. Return STRICT JSON with the top ${Math.min(topK, chunk.length)} best matches sorted highest-score first:
+{
+  "results": [
+    {
+      "index": 12,
+      "end_index": 12,
+      "score": 0.93,
+      "verdict": "strong",
+      "reason": "1 kalimat singkat Bahasa Indonesia menjelaskan kecocokan makna dengan klaim naskah."
     }
-    seen.add(r.index);
-    const score = clamp01(r.score);
-    const verdict: "strong" | "partial" | "weak" =
-      score >= 0.75 ? "strong" : score >= 0.45 ? "partial" : "weak";
-    judgments.push({
-      index: r.index,
-      score,
-      verdict,
-      reason: String(r.reason ?? "").trim(),
+  ]
+}`;
+
+  try {
+    const { data, modelUsed } = await callGeminiFlashJson<{
+      results?: Array<{
+        index?: number;
+        end_index?: number;
+        score?: number;
+        verdict?: string;
+        reason?: string;
+      }>;
+    }>({
+      prompt,
+      apiKey,
+      temperature: 0,
+      maxOutputTokens: 1024,
+      timeoutMs: 24000,
     });
-  }
 
-  return judgments.length > 0
-    ? { judgments, modelUsed: res.modelUsed }
-    : null;
-}
+    if (!Array.isArray(data?.results) || data.results.length === 0) {
+      return null;
+    }
 
-// ============================================================================
-// Layer 4: Ultra-Frugal Per-Sentence Cached Embedding Fallback (ONLY if Flash fails)
-// ============================================================================
+    const seen = new Set<number>();
+    const matches: FlashMatchResult[] = [];
+    for (const r of data.results) {
+      if (
+        typeof r.index !== "number" ||
+        !Number.isInteger(r.index) ||
+        r.index < 0 ||
+        r.index >= chunk.length ||
+        typeof r.score !== "number"
+      ) {
+        continue;
+      }
+      const startOrig = chunk[r.index].origIdx;
+      if (seen.has(startOrig)) continue;
+      seen.add(startOrig);
 
-function cosineSimilarity(a: number[], b: number[]): number {
-  let dot = 0;
-  let normA = 0;
-  let normB = 0;
-  const len = Math.min(a.length, b.length);
-  for (let i = 0; i < len; i++) {
-    dot += a[i] * b[i];
-    normA += a[i] * a[i];
-    normB += b[i] * b[i];
-  }
-  const denom = Math.sqrt(normA) * Math.sqrt(normB);
-  return denom > 0 ? dot / denom : 0;
-}
+      // Allow spanning up to 2 adjacent sentences on the same page if Flash indicated end_index
+      let endPos = r.index;
+      if (
+        typeof r.end_index === "number" &&
+        Number.isInteger(r.end_index) &&
+        r.end_index > r.index &&
+        r.end_index <= Math.min(r.index + 2, chunk.length - 1) &&
+        chunk[r.end_index].page === chunk[r.index].page
+      ) {
+        endPos = r.end_index;
+      }
 
-function calibrateEmbeddingCosine(rawCosine: number): number {
-  return clamp01((rawCosine - 0.5) / 0.42);
-}
+      const score = clamp01(r.score);
+      const verdict: "strong" | "partial" | "weak" =
+        score >= 0.75 ? "strong" : score >= 0.45 ? "partial" : "weak";
 
-async function embedCompactFallback(
-  query: string,
-  candidateTexts: string[],
-  apiKey: string
-): Promise<{ scores: number[]; modelUsed: string }> {
-  const modelName =
-    process.env.GEMINI_EMBEDDING_MODEL?.trim() || "gemini-embedding-001";
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    modelName
-  )}:batchEmbedContents?key=${encodeURIComponent(apiKey)}`;
+      matches.push({
+        startIdx: startOrig,
+        endIdx: chunk[endPos].origIdx,
+        score,
+        verdict,
+        reason: String(r.reason ?? "").trim(),
+      });
+    }
 
-  // Reuse cached per-sentence vectors so we ONLY embed uncached sentences
-  const hashes = candidateTexts.map((t) => getSentenceHash(t));
-  const missingPositions: number[] = [];
-  const docVectors: Array<number[] | null> = hashes.map((h, i) => {
-    const cached = sentenceEmbeddingCache.get(h);
-    if (cached) return cached;
-    missingPositions.push(i);
+    return matches.length > 0 ? { matches, modelUsed } : null;
+  } catch {
     return null;
-  });
-
-  if (missingPositions.length > 0) {
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        requests: missingPositions.map((pos) => ({
-          model: `models/${modelName}`,
-          content: {
-            parts: [{ text: truncateForPrompt(candidateTexts[pos], 340) }],
-          },
-          taskType: "RETRIEVAL_DOCUMENT",
-          outputDimensionality: 768,
-        })),
-      }),
-      signal: AbortSignal.timeout(18000),
-    });
-    if (!res.ok) {
-      throw new Error(`Gemini Embedding fallback HTTP ${res.status}`);
-    }
-    const data = (await res.json()) as {
-      embeddings?: Array<{ values: number[] }>;
-    };
-    if (!data.embeddings || data.embeddings.length !== missingPositions.length) {
-      throw new Error("Incomplete embedding fallback response.");
-    }
-    missingPositions.forEach((pos, idx) => {
-      const vec = data.embeddings![idx].values;
-      docVectors[pos] = vec;
-      setCachedSentenceEmbedding(hashes[pos], vec);
-    });
   }
+}
 
-  const qRes = await fetch(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      requests: [
-        {
-          model: `models/${modelName}`,
-          content: { parts: [{ text: truncateForPrompt(query, 360) }] },
-          taskType: "RETRIEVAL_QUERY",
-          outputDimensionality: 768,
-        },
-      ],
-    }),
-    signal: AbortSignal.timeout(15000),
-  });
-  if (!qRes.ok) {
-    throw new Error(`Gemini Query Embedding fallback HTTP ${qRes.status}`);
-  }
-  const qData = (await qRes.json()) as {
-    embeddings?: Array<{ values: number[] }>;
+function mergeBoundingBoxes(boxes: BoundingBox[]): BoundingBox {
+  return {
+    x0: Math.min(...boxes.map((b) => b.x0)),
+    y0: Math.min(...boxes.map((b) => b.y0)),
+    x1: Math.max(...boxes.map((b) => b.x1)),
+    y1: Math.max(...boxes.map((b) => b.y1)),
+    nx0: Math.min(...boxes.map((b) => b.nx0)),
+    ny0: Math.min(...boxes.map((b) => b.ny0)),
+    nx1: Math.max(...boxes.map((b) => b.nx1)),
+    ny1: Math.max(...boxes.map((b) => b.ny1)),
   };
-  const qVec = qData.embeddings?.[0]?.values;
-  if (!qVec) throw new Error("Missing query embedding vector.");
+}
 
-  const scores = docVectors.map((vec) =>
-    vec ? calibrateEmbeddingCosine(cosineSimilarity(vec, qVec)) : 0
+function buildCandidateFromSpanRange(
+  sentences: ClientSentenceSpan[],
+  match: FlashMatchResult,
+  rank: number
+): CandidateMatch {
+  const first = sentences[match.startIdx];
+  const lastIdx = Math.min(
+    Math.max(match.startIdx, match.endIdx),
+    sentences.length - 1
   );
-  return { scores, modelUsed: modelName };
+
+  // Merge adjacent same-page sentences if a paraphrase spanned 2 sentences
+  const included: ClientSentenceSpan[] = [first];
+  for (let i = match.startIdx + 1; i <= lastIdx; i++) {
+    if (sentences[i].page_number === first.page_number) {
+      included.push(sentences[i]);
+    } else {
+      break;
+    }
+  }
+
+  const combinedText = included.map((s) => s.text).join(" ");
+  const combinedLines = included.flatMap((s) =>
+    s.line_bboxes.length > 0 ? s.line_bboxes : [s.union_bbox]
+  );
+  const combinedUnion = mergeBoundingBoxes(included.map((s) => s.union_bbox));
+
+  return {
+    rank,
+    similarity_score: +match.score.toFixed(4),
+    page_number: first.page_number,
+    page_width: first.page_width,
+    page_height: first.page_height,
+    matched_sentence: combinedText,
+    union_bbox: combinedUnion,
+    line_bboxes: combinedLines,
+    verdict: match.verdict,
+    reason: match.reason || undefined,
+  };
 }
 
 function scoreToVerdict(score: number): "strong" | "partial" | "weak" {
@@ -599,7 +483,7 @@ function scoreToVerdict(score: number): "strong" | "partial" | "weak" {
 }
 
 // ============================================================================
-// Main Route Handler (Option 1: Flash-First, 0 Embedding Requests Normally)
+// Main Route Handler: Full-Document 1-Shot Flash Tracing (0 Embedding Calls!)
 // ============================================================================
 
 export async function POST(req: NextRequest) {
@@ -622,9 +506,10 @@ export async function POST(req: NextRequest) {
       const { bodySentences: sentences, filteredCount } =
         filterBodySentences(rawSlice);
 
-      // Instant Result Cache check (0 API calls & 0 tokens!)
+      // Instant server-side result cache (0 API calls & 0 tokens on repeat clicks)
       const resultCacheKey = crypto
         .createHash("sha256")
+        .update("v3-fulldoc|")
         .update(payload.pdf_filename ?? "")
         .update("|")
         .update(cleanedQuery.toLowerCase())
@@ -652,139 +537,111 @@ export async function POST(req: NextRequest) {
         process.env.GEMINI_API_KEY?.trim() ||
         process.env.GOOGLE_API_KEY?.trim();
 
-      // Detect language mismatch so we ONLY spend a translation call when genuinely cross-lingual
-      const queryIsIndonesian = isLikelyIndonesian(cleanedQuery);
-      const pdfSampleText = sentences
-        .slice(0, 12)
-        .map((s) => s.text)
-        .join(" ");
-      const pdfIsIndonesian = isLikelyIndonesian(pdfSampleText);
-      const isCrossLingual = queryIsIndonesian !== pdfIsIndonesian;
-
-      let translatedQuery: string | null = null;
-      let expandedKeywords: string[] = [];
-      if (geminiKey && isCrossLingual) {
-        const expanded = await expandCrossLingualQuery(
-          cleanedQuery,
-          pdfIsIndonesian ? "Indonesian" : "English",
-          geminiKey
-        );
-        if (expanded) {
-          translatedQuery = expanded.translatedClaim;
-          expandedKeywords = expanded.keywords;
-        }
-      }
-
-      // Stage 1: Zero-cost local BM25 + Bigram retrieval over clean body sentences
-      const searchQueries = [
-        cleanedQuery,
-        ...(translatedQuery ? [translatedQuery] : []),
-        ...(expandedKeywords.length > 0 ? [expandedKeywords.join(" ")] : []),
-      ];
-      const lexicalScores = bm25ScoreSentences(
-        searchQueries,
-        sentences.map((s) => s.text)
-      );
-
-      let rankedItems: Array<{
-        idx: number;
-        score: number;
-        verdict: "strong" | "partial" | "weak";
-        reason?: string;
-      }> = lexicalScores
-        .map((score, idx) => ({
-          idx,
-          score,
-          verdict: scoreToVerdict(score),
-        }))
-        .sort((a, b) => b.score - a.score);
-
+      let finalMatches: FlashMatchResult[] = [];
       let engineUsed = "bm25-local";
-      let geminiWarning: string | undefined;
 
       if (geminiKey && sentences.length > 0) {
-        // Stage 2 (PRIMARY): Single-shot Gemini Flash-Lite / Flash rerank on Top 12 (0 embedding requests!)
-        const FLASH_POOL_SIZE = 12;
-        const flashPool = rankedItems.slice(
-          0,
-          Math.min(FLASH_POOL_SIZE, sentences.length)
-        );
+        // Partition clean body sentences into full-coverage chunks (~24,000 chars each, max 3 chunks)
+        // For typical 5-25 page papers (<= ~240 sentences), this is ONLY 1 SINGLE API REQUEST with 100% recall!
+        const MAX_CHUNK_CHARS = 24000;
+        const MAX_CHUNK_SENTENCES = 240;
+        const chunks: Array<Array<{ origIdx: number; page: number; text: string }>> =
+          [];
 
-        const flashResult = await rerankAndVerifyWithFlash(
-          cleanedQuery,
-          flashPool.map((item) => ({
-            idx: item.idx,
-            page: sentences[item.idx].page_number,
-            text: sentences[item.idx].text,
-          })),
-          topK,
-          geminiKey
-        );
+        let currentChunk: Array<{ origIdx: number; page: number; text: string }> =
+          [];
+        let currentChars = 0;
 
-        if (flashResult && flashResult.judgments.length > 0) {
-          rankedItems = flashResult.judgments
-            .map((j) => {
-              const orig = flashPool[j.index];
-              const finalScore = clamp01(j.score * 0.94 + orig.score * 0.06);
-              return {
-                idx: orig.idx,
-                score: finalScore,
-                verdict: j.verdict,
-                reason: j.reason || undefined,
-              };
-            })
-            .sort((a, b) => b.score - a.score);
-          engineUsed = `flash-direct:${flashResult.modelUsed}`;
-        } else {
-          // Stage 2 (FALLBACK ONLY if all Flash models failed):
-          // Ultra-frugal per-sentence cached Embedding on Top 8 + 1 query
-          try {
-            const EMBED_FALLBACK_LIMIT = 8;
-            const embedPool = rankedItems.slice(
-              0,
-              Math.min(EMBED_FALLBACK_LIMIT, sentences.length)
-            );
-            const fallback = await embedCompactFallback(
-              translatedQuery ?? cleanedQuery,
-              embedPool.map((item) => sentences[item.idx].text),
-              geminiKey
-            );
-            rankedItems = embedPool
-              .map((item, pos) => {
-                const score = clamp01(
-                  fallback.scores[pos] * 0.85 + item.score * 0.15
-                );
-                return {
-                  idx: item.idx,
-                  score,
-                  verdict: scoreToVerdict(score),
-                };
-              })
-              .sort((a, b) => b.score - a.score);
-            engineUsed = `embed-fallback:${fallback.modelUsed}`;
-          } catch (err) {
-            geminiWarning = err instanceof Error ? err.message : String(err);
+        for (let i = 0; i < sentences.length; i++) {
+          const s = sentences[i];
+          const est = Math.min(s.text.length, 340) + 18;
+          if (
+            currentChunk.length > 0 &&
+            (currentChunk.length >= MAX_CHUNK_SENTENCES ||
+              currentChars + est > MAX_CHUNK_CHARS)
+          ) {
+            chunks.push(currentChunk);
+            currentChunk = [];
+            currentChars = 0;
           }
+          currentChunk.push({ origIdx: i, page: s.page_number, text: s.text });
+          currentChars += est;
+        }
+        if (currentChunk.length > 0) chunks.push(currentChunk);
+
+        // If a massive book has > 3 chunks (> ~700 sentences), prioritize the 3 chunks with highest BM25 activity
+        let selectedChunks = chunks;
+        if (chunks.length > 3) {
+          const lex = bm25ScoreSentences(
+            cleanedQuery,
+            sentences.map((s) => s.text)
+          );
+          selectedChunks = chunks
+            .map((ch) => {
+              const topScore = Math.max(...ch.map((c) => lex[c.origIdx] ?? 0));
+              return { ch, topScore };
+            })
+            .sort((a, b) => b.topScore - a.topScore)
+            .slice(0, 3)
+            .map((x) => x.ch);
+        }
+
+        const chunkResults = await Promise.all(
+          selectedChunks.map((chunk) =>
+            searchChunkWithGeminiFlash({
+              draftClaim: cleanedQuery,
+              chunk,
+              topK: Math.max(topK, 3),
+              apiKey: geminiKey,
+            })
+          )
+        );
+
+        const validResults = chunkResults.filter(
+          (r): r is { matches: FlashMatchResult[]; modelUsed: string } =>
+            r !== null && r.matches.length > 0
+        );
+
+        if (validResults.length > 0) {
+          const merged = validResults
+            .flatMap((r) => r.matches)
+            .sort((a, b) => b.score - a.score);
+
+          // Deduplicate overlapping start indices
+          const seenStart = new Set<number>();
+          for (const m of merged) {
+            if (!seenStart.has(m.startIdx)) {
+              seenStart.add(m.startIdx);
+              finalMatches.push(m);
+            }
+          }
+          engineUsed = `flash-fulldoc:${validResults[0].modelUsed}:${selectedChunks.length}ch`;
         }
       }
 
-      const candidates: CandidateMatch[] = rankedItems
+      // Local BM25 fallback ONLY if Gemini Flash wasn't configured or failed
+      if (finalMatches.length === 0) {
+        const lexScores = bm25ScoreSentences(
+          cleanedQuery,
+          sentences.map((s) => s.text)
+        );
+        finalMatches = lexScores
+          .map((score, idx) => ({
+            startIdx: idx,
+            endIdx: idx,
+            score,
+            verdict: scoreToVerdict(score),
+            reason: "",
+          }))
+          .sort((a, b) => b.score - a.score);
+        engineUsed = "bm25-local";
+      }
+
+      const candidates: CandidateMatch[] = finalMatches
         .slice(0, Math.min(Math.max(1, topK), sentences.length))
-        .map((item, rankIdx) => {
-          const span = sentences[item.idx];
-          return {
-            rank: rankIdx + 1,
-            similarity_score: +item.score.toFixed(4),
-            page_number: span.page_number,
-            page_width: span.page_width,
-            page_height: span.page_height,
-            matched_sentence: span.text,
-            union_bbox: span.union_bbox,
-            line_bboxes: span.line_bboxes,
-            verdict: item.verdict,
-            reason: item.reason,
-          };
-        });
+        .map((match, rankIdx) =>
+          buildCandidateFromSpanRange(sentences, match, rankIdx + 1)
+        );
 
       const responseBody = {
         citation_key: payload.citation_key,
@@ -795,11 +652,9 @@ export async function POST(req: NextRequest) {
         total_sentences_indexed: sentences.length,
         filtered_references_count: filteredCount,
         engine: engineUsed,
-        ...(geminiWarning ? { gemini_warning: geminiWarning } : {}),
       };
 
-      // Cache successful AI verifications for instant 0-token repeat clicks
-      if (!geminiWarning && candidates.length > 0) {
+      if (candidates.length > 0 && engineUsed.startsWith("flash-fulldoc")) {
         setCachedResult(resultCacheKey, responseBody, engineUsed);
       }
 

@@ -14,7 +14,33 @@ export function extractCitationAtOffset(
 ): DetectedCitation | null {
   if (!fullText) return null;
 
-  const clampedOffset = Math.max(0, Math.min(cursorOffset, fullText.length));
+  let clampedOffset = Math.max(0, Math.min(cursorOffset, fullText.length));
+  // If cursor sits right after sentence-ending punctuation (e.g. `\cite{key}.|`), step back inside the sentence
+  if (
+    clampedOffset > 0 &&
+    /[.!?\n]/.test(fullText[clampedOffset - 1] ?? "") &&
+    (clampedOffset === fullText.length || /\s/.test(fullText[clampedOffset] ?? " "))
+  ) {
+    clampedOffset = Math.max(0, clampedOffset - 1);
+  }
+
+  const NON_TERMINAL_ABBREVS = [
+    "al.",
+    "dkk.",
+    "e.g.",
+    "i.e.",
+    "fig.",
+    "eq.",
+    "tab.",
+    "sec.",
+    "vol.",
+    "no.",
+    "pp.",
+    "hal.",
+    "vs.",
+    "dr.",
+    "prof.",
+  ];
 
   let start = clampedOffset;
   while (start > 0) {
@@ -27,13 +53,9 @@ export function extractCitationAtOffset(
       /\s/.test(fullText[start] ?? " ")
     ) {
       const preceding = fullText
-        .slice(Math.max(0, start - 6), start)
+        .slice(Math.max(0, start - 7), start)
         .toLowerCase();
-      if (
-        !preceding.endsWith("al.") &&
-        !preceding.endsWith("e.g.") &&
-        !preceding.endsWith("i.e.")
-      ) {
+      if (!NON_TERMINAL_ABBREVS.some((ab) => preceding.endsWith(ab))) {
         break;
       }
     }
@@ -51,13 +73,9 @@ export function extractCitationAtOffset(
       /\s/.test(fullText[end + 1] ?? " ")
     ) {
       const recent = fullText
-        .slice(Math.max(0, end - 5), end + 1)
+        .slice(Math.max(0, end - 6), end + 1)
         .toLowerCase();
-      if (
-        !recent.endsWith("al.") &&
-        !recent.endsWith("e.g.") &&
-        !recent.endsWith("i.e.")
-      ) {
+      if (!NON_TERMINAL_ABBREVS.some((ab) => recent.endsWith(ab))) {
         end++;
         break;
       }

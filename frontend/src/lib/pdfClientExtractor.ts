@@ -22,6 +22,7 @@ interface RawWordBox {
 
 const ACADEMIC_ABBREVIATIONS = new Set([
   "al.",
+  "dkk.",
   "fig.",
   "figs.",
   "eq.",
@@ -48,6 +49,7 @@ const ACADEMIC_ABBREVIATIONS = new Set([
   "nos.",
   "pp.",
   "p.",
+  "hal.",
   "ca.",
   "approx.",
   "dept.",
@@ -109,14 +111,13 @@ function isSentenceBoundary(currentWord: string, nextWord: string | null): boole
 }
 
 /**
- * Detects bibliography/reference entries, affiliations, URLs, and table junk so
- * citation verification focuses strictly on real academic body prose.
+ * Detects bibliography/reference entries, affiliations, and pure non-prose junk
+ * while preserving metric-heavy scientific body sentences.
  */
 function isLikelyReferenceOrMetadata(text: string): boolean {
   const trimmed = text.trim();
-  if (trimmed.length < 32) return true;
+  if (trimmed.length < 22) return true;
 
-  // Reject numbered/bracketed bibliography entries like "[12] A. Smith, B. Jones..."
   if (/^\[\d{1,3}\]\s+[A-Z]/.test(trimmed)) return true;
   if (
     /^\d{1,3}\.\s+[A-Z][a-zA-Z'-]+,?\s+[A-Z]\./.test(trimmed) &&
@@ -126,17 +127,23 @@ function isLikelyReferenceOrMetadata(text: string): boolean {
   }
 
   let bibSignals = 0;
-  // Author-initial patterns (e.g. "Vaswani, A." or "A. Vaswani, N. Shazeer")
   const initialMatches =
-    trimmed.match(/\b[A-Z]\.\s*(?:[A-Z]\.\s*)?[A-Z][a-z]{2,}\b|\b[A-Z][a-z]{2,},\s*[A-Z]\./g) ??
-    [];
+    trimmed.match(
+      /\b[A-Z]\.\s*(?:[A-Z]\.\s*)?[A-Z][a-z]{2,}\b|\b[A-Z][a-z]{2,},\s*[A-Z]\./g
+    ) ?? [];
   if (initialMatches.length >= 2) bibSignals += 2;
-  else if (initialMatches.length === 1 && /^\s*[A-Z][a-z]+,\s*[A-Z]\./.test(trimmed)) {
+  else if (
+    initialMatches.length === 1 &&
+    /^\s*[A-Z][a-z]+,\s*[A-Z]\./.test(trimmed)
+  ) {
     bibSignals += 2;
   }
 
-  // Publication years & page/volume markers
-  if (/\b(?:pp\.?\s*\d+[-–]\d+|vol\.?\s*\d+|no\.?\s*\d+|pages?\s+\d+[-–]\d+)\b/i.test(trimmed)) {
+  if (
+    /\b(?:pp\.?\s*\d+[-–]\d+|vol\.?\s*\d+|no\.?\s*\d+|pages?\s+\d+[-–]\d+)\b/i.test(
+      trimmed
+    )
+  ) {
     bibSignals += 2;
   }
   if (/\b(?:doi:|doi\.org|arxiv:|isbn\b|issn\b|https?:\/\/)/i.test(trimmed)) {
@@ -155,7 +162,6 @@ function isLikelyReferenceOrMetadata(text: string): boolean {
   }
   if (bibSignals >= 3) return true;
 
-  // Author affiliation / contact / copyright blocks
   if (
     /@[a-z0-9.-]+\.[a-z]{2,}/i.test(trimmed) ||
     /\b(?:corresponding\s+author|received\s+\d+|accepted\s+\d+|published\s+online|all\s+rights\s+reserved|©\s*(?:19|20)\d{2})\b/i.test(
@@ -165,13 +171,93 @@ function isLikelyReferenceOrMetadata(text: string): boolean {
     return true;
   }
 
-  // Reject table rows / numeric dumps (high digit/punctuation ratio)
+  // Softened ratio so scientific findings with metrics/percentages are preserved
   const letters = (trimmed.match(/[a-zA-Z]/g) ?? []).length;
   const digits = (trimmed.match(/\d/g) ?? []).length;
-  if (letters < Math.max(20, Math.floor(trimmed.length * 0.5))) return true;
-  if (digits > letters * 0.45) return true;
+  if (letters < Math.max(14, Math.floor(trimmed.length * 0.42))) return true;
+  if (digits > letters * 0.75) return true;
 
   return false;
+}
+
+/**
+ * Orders words in true human reading order, automatically detecting 2-column
+ * academic layouts (IEEE/ACM/Elsevier) so left and right columns never interleave.
+ */
+function orderWordsIntoVisualLines(
+  rawWords: RawWordBox[],
+  pageWidth: number
+): RawWordBox[][] {
+  if (rawWords.length === 0) return [];
+
+  const midX = pageWidth * 0.5;
+  const gutterLeft = pageWidth * 0.46;
+  const gutterRight = pageWidth * 0.54;
+
+  let leftCount = 0;
+  let rightCount = 0;
+  let crossCount = 0;
+
+  for (const w of rawWords) {
+    if (w.x1 <= gutterLeft) leftCount++;
+    else if (w.x0 >= gutterRight) rightCount++;
+    else if (w.x0 < gutterLeft && w.x1 > gutterRight) crossCount++;
+  }
+
+  const isTwoColumn =
+    rawWords.length >= 40 &&
+    leftCount >= 18 &&
+    rightCount >= 18 &&
+    crossCount / rawWords.length < 0.08;
+
+  const groupColumnLines = (words: RawWordBox[]): RawWordBox[][] => {
+    const sorted = [...words].sort((a, b) =>
+      Math.abs(a.y0 - b.y0) <= 5 ? a.x0 - b.x0 : a.y0 - b.y0
+    );
+    const lines: RawWordBox[][] = [];
+    for (const w of sorted) {
+      const lastLine = lines[lines.length - 1];
+      if (lastLine && Math.abs(lastLine[0].y0 - w.y0) <= 5.5) {
+        lastLine.push(w);
+      } else {
+        lines.push([w]);
+      }
+    }
+    for (const line of lines) {
+      line.sort((a, b) => a.x0 - b.x0);
+    }
+    return lines;
+  };
+
+  if (!isTwoColumn) {
+    return groupColumnLines(rawWords);
+  }
+
+  // Separate full-width header/title/abstract spans (above/below 2-column body) from column words
+  const topFullWidth: RawWordBox[] = [];
+  const leftCol: RawWordBox[] = [];
+  const rightCol: RawWordBox[] = [];
+
+  // Find Y coordinate where two-column flow starts
+  const rightMinY = Math.min(
+    ...rawWords.filter((w) => w.x0 >= gutterRight).map((w) => w.y0)
+  );
+
+  for (const w of rawWords) {
+    if (w.y0 < rightMinY - 12) {
+      topFullWidth.push(w);
+    } else if ((w.x0 + w.x1) / 2 < midX) {
+      leftCol.push(w);
+    } else {
+      rightCol.push(w);
+    }
+  }
+
+  return [
+    ...groupColumnLines(topFullWidth),
+    ...groupColumnLines(leftCol),
+    ...groupColumnLines(rightCol),
+  ];
 }
 
 function computeBboxes(
@@ -179,17 +265,18 @@ function computeBboxes(
   pageWidth: number,
   pageHeight: number
 ): { lineBboxes: BoundingBox[]; unionBbox: BoundingBox } {
-  const lineGroups = new Map<number, RawWordBox[]>();
+  const lineGroups = new Map<string, RawWordBox[]>();
   for (const w of words) {
-    const arr = lineGroups.get(w.lineKey);
+    // Include coarse column bucket so 2-column highlights stay crisp per line
+    const colBucket = w.x0 >= pageWidth * 0.5 ? "R" : "L";
+    const key = `${colBucket}:${w.lineKey}`;
+    const arr = lineGroups.get(key);
     if (arr) arr.push(w);
-    else lineGroups.set(w.lineKey, [w]);
+    else lineGroups.set(key, [w]);
   }
 
   const lineBboxes: BoundingBox[] = [];
-  const sortedKeys = Array.from(lineGroups.keys()).sort((a, b) => a - b);
-  for (const key of sortedKeys) {
-    const grp = lineGroups.get(key)!;
+  for (const grp of Array.from(lineGroups.values())) {
     const lx0 = Math.min(...grp.map((g) => g.x0));
     const ly0 = Math.min(...grp.map((g) => g.y0));
     const lx1 = Math.max(...grp.map((g) => g.x1));
@@ -210,19 +297,18 @@ function computeBboxes(
 
 /**
  * Extracts clean academic body sentences and exact physical bounding boxes
- * directly in the browser via `pdfjs-dist`, automatically excluding References /
- * Bibliography sections, running headers/footers, and table/metadata noise.
+ * directly in the browser via `pdfjs-dist`, with automatic 2-column reading
+ * order and References/Bibliography exclusion.
  */
 export async function extractPdfSentencesFromUrl(
   pdfUrl: string,
   maxPages = 60
 ): Promise<ExtractedPdfSentence[]> {
-  const cacheKey = `v2:${pdfUrl}`;
+  const cacheKey = `v3:${pdfUrl}`;
   const cached = sentenceCache.get(cacheKey);
   if (cached) return cached;
 
   const { pdfjs } = await import("react-pdf");
-  // Always override pdfjs default ("pdf.worker.mjs") with our same-origin bundled worker
   pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
 
   const res = await fetch(pdfUrl);
@@ -252,17 +338,17 @@ export async function extractPdfSentencesFromUrl(
     for (const item of textContent.items) {
       if (!("str" in item) || !item.str || !item.str.trim()) continue;
       const str = item.str.trim();
-      const tx = item.transform; // [scaleX, skewY, skewX, scaleY, x, y]
+      const tx = item.transform;
       const fontHeight = Math.max(Math.hypot(tx[2], tx[3]), 8);
       const x0 = tx[4];
       const yBottom = pageHeight - tx[5];
       const y0 = Math.max(0, yBottom - fontHeight * 0.9);
       const y1 = Math.min(pageHeight, yBottom + fontHeight * 0.2);
 
-      // Skip running headers & footers (extreme top/bottom 4.5% of page)
+      // Skip running headers & footers (extreme top/bottom 4% of page)
       const ny0 = y0 / Math.max(pageHeight, 1);
       const ny1 = y1 / Math.max(pageHeight, 1);
-      if (ny1 < 0.045 || ny0 > 0.945) continue;
+      if (ny1 < 0.04 || ny0 > 0.95) continue;
 
       const itemWidth = Math.max(item.width || str.length * fontHeight * 0.45, 2);
       const lineKey = Math.round(y0 / 6);
@@ -300,22 +386,7 @@ export async function extractPdfSentencesFromUrl(
 
     if (rawWords.length === 0) continue;
 
-    // Group words into visual lines to detect section headings (References / Bibliography / Appendix)
-    const visualLines: RawWordBox[][] = [];
-    let currentLine: RawWordBox[] = [];
-    for (const w of rawWords) {
-      if (
-        currentLine.length === 0 ||
-        Math.abs(currentLine[0].lineKey - w.lineKey) <= 1
-      ) {
-        currentLine.push(w);
-      } else {
-        visualLines.push(currentLine);
-        currentLine = [w];
-      }
-    }
-    if (currentLine.length > 0) visualLines.push(currentLine);
-
+    const visualLines = orderWordsIntoVisualLines(rawWords, pageWidth);
     const bodyWords: RawWordBox[] = [];
     const canEnterReferences =
       totalPages <= 2 || pageNum >= Math.max(2, Math.floor(totalPages * 0.35));
@@ -326,7 +397,6 @@ export async function extractPdfSentencesFromUrl(
         .join(" ")
         .replace(/\s+/g, " ")
         .trim();
-      // Normalize spaced-out headings like "R E F E R E N C E S"
       const compactHeading = lineText.replace(/^([A-Za-z]\s+){5,}[A-Za-z]$/, (m) =>
         m.replace(/\s+/g, "")
       );
@@ -369,10 +439,9 @@ export async function extractPdfSentencesFromUrl(
 
     if (bodyWords.length === 0) continue;
 
-    // Segment clean body words into sentences
     let currentWords: RawWordBox[] = [];
     const flushSentence = () => {
-      if (currentWords.length < 6) {
+      if (currentWords.length < 4) {
         currentWords = [];
         return;
       }
