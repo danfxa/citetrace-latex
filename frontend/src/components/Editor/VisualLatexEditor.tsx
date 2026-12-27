@@ -24,6 +24,11 @@ import {
 } from "lucide-react";
 import { DetectedCitation, ProjectFile, ThemeMode } from "@/types/project";
 import { BibEntrySummary } from "@/lib/citationParser";
+import {
+  buildLabelNumberMap,
+  KatexMath,
+  RenderedLatexProse,
+} from "@/lib/latexVisualRenderer";
 
 // ============================================================================
 // Structured LaTeX <-> Visual Document Parser & Lossless Round-Trip Serializer
@@ -70,6 +75,7 @@ type VisualBlock =
   | {
       id: string;
       type: "equation";
+      envName: string;
       formula: string;
       label: string;
       numbered: boolean;
@@ -81,6 +87,14 @@ type VisualBlock =
       caption: string;
       label: string;
       rawLatex: string;
+      lineNumber: number;
+    }
+  | {
+      id: string;
+      type: "callout";
+      envName: string;
+      title: string;
+      text: string;
       lineNumber: number;
     }
   | {
@@ -138,28 +152,53 @@ function replaceBalancedCommandArg(
 function summarizeRawBlock(raw: string): string {
   const trimmed = raw.trim();
   if (/^\\(?:newpage|clearpage|pagebreak)\b/.test(trimmed)) {
-    return "Pemisah Halaman (Page Break)";
+    return "Pemisah Halaman";
   }
   if (/^\\tableofcontents\b/.test(trimmed)) {
-    return "Daftar Isi Otomatis (\\tableofcontents)";
+    return "Daftar Isi Otomatis";
   }
-  if (/^\\(?:bibliography|printbibliography|bibliographystyle)\b/.test(trimmed)) {
+  if (/^\\listoffigures\b/.test(trimmed)) {
+    return "Daftar Gambar Otomatis";
+  }
+  if (/^\\listoftables\b/.test(trimmed)) {
+    return "Daftar Tabel Otomatis";
+  }
+  if (/^\\(?:bibliography|printbibliography)\b/.test(trimmed)) {
     const m = /\\bibliography\{([^}]+)\}/.exec(trimmed);
     return m ? `Daftar Pustaka (${m[1]}.bib)` : "Daftar Pustaka Otomatis";
   }
+  if (/^\\bibliographystyle\b/.test(trimmed)) {
+    return ""; // Hide style directive silently while preserving verbatim in LaTeX
+  }
   if (/\\lstinputlisting/.test(trimmed)) {
     const m = /\\lstinputlisting(?:\[[^\]]*\])?\{([^}]+)\}/.exec(trimmed);
-    return m ? `Lampiran Kode: ${m[1]}` : "Lampiran Kode Sumber";
+    return m ? `Lampiran Kode Sumber: ${m[1]}` : "Lampiran Kode Sumber";
   }
-  if (/^\\addcontentsline/.test(trimmed)) {
-    return "Penanda Daftar Isi (\\addcontentsline)";
+  if (/^\\(?:addcontentsline|vspace|hspace|noindent|thispagestyle|pagestyle)\b/.test(trimmed)) {
+    return ""; // Keep silently in LaTeX without cluttering visual paper
   }
   if (/^\\(?:input|include)\{/.test(trimmed)) {
     const m = /\\(?:input|include)\{([^}]+)\}/.exec(trimmed);
     return m ? `Sisipan Sub-dokumen: ${m[1]}` : "Sisipan Sub-dokumen";
   }
-  return trimmed.slice(0, 65) + (trimmed.length > 65 ? "..." : "");
+  if (/^\\appendix\b/.test(trimmed)) {
+    return "Lampiran (Appendix)";
+  }
+  return "";
 }
+
+const CALLOUT_LABELS: Record<string, string> = {
+  theorem: "Teorema",
+  lemma: "Lema",
+  proposition: "Proposisi",
+  corollary: "Akibat",
+  definition: "Definisi",
+  remark: "Catatan",
+  proof: "Bukti",
+  quote: "Kutipan",
+  quotation: "Kutipan",
+  center: "",
+};
 
 function parseLatexDocument(source: string): ParsedLatexDocument {
   const beginMatch = /\\begin\{document\}/.exec(source);
@@ -220,7 +259,7 @@ function parseLatexDocument(source: string): ParsedLatexDocument {
       continue;
     }
 
-    // Comment lines: group or preserve silently in raw only if non-decorative
+    // Comment lines: preserved verbatim silently
     if (trimmed.startsWith("%")) {
       flushParagraph();
       const commentLines = [rawLine];
@@ -270,29 +309,35 @@ function parseLatexDocument(source: string): ParsedLatexDocument {
       continue;
     }
 
-    // Environment blocks: abstract, figure, table, itemize, enumerate, equation, align
-    const envMatch = /^\\begin\{(abstract|figure\*?|table\*?|itemize|enumerate|equation\*?|align\*?)\}/.exec(
-      trimmed
-    );
+    // Environment blocks (supports equation, align, gather, multline, figure, table, itemize, enumerate, abstract, theorem, proof, quote, center, etc.)
+    const envMatch =
+      /^\\begin\{(abstract|figure\*?|table\*?|itemize|enumerate|equation\*?|align\*?|gather\*?|multline\*?|eqnarray\*?|theorem|lemma|proposition|corollary|definition|remark|proof|quote|quotation|center)\}/.exec(
+        trimmed
+      );
     if (envMatch) {
       flushParagraph();
       const envName = envMatch[1];
       const endTag = `\\end{${envName}}`;
       const envLines = [rawLine];
-      while (i + 1 < lines.length && !lines[i].includes(endTag)) {
+      let depth = 1;
+      if (rawLine.includes(endTag)) depth = 0;
+
+      while (depth > 0 && i + 1 < lines.length) {
         i++;
-        envLines.push(lines[i]);
+        const l = lines[i];
+        envLines.push(l);
+        if (l.includes(`\\begin{${envName}}`)) depth++;
+        if (l.includes(endTag)) depth--;
       }
+
       const fullEnv = envLines.join("\n");
+      const escapedEnv = envName.replace("*", "\\*");
       const inner = fullEnv
         .replace(
-          new RegExp(`^\\s*\\\\begin\\{${envName.replace("*", "\\*")}\\}(?:\\[[^\\]]*\\])?`),
+          new RegExp(`^\\s*\\\\begin\\{${escapedEnv}\\}(?:\\[[^\\]]*\\])?`),
           ""
         )
-        .replace(
-          new RegExp(`\\\\end\\{${envName.replace("*", "\\*")}\\}\\s*$`),
-          ""
-        )
+        .replace(new RegExp(`\\\\end\\{${escapedEnv}\\}\\s*$`), "")
         .trim();
 
       if (envName === "abstract") {
@@ -332,7 +377,7 @@ function parseLatexDocument(source: string): ParsedLatexDocument {
         });
       } else if (envName === "itemize" || envName === "enumerate") {
         const items = inner
-          .split(/\\item(?:\[[^\]]*\])?\s+/)
+          .split(/(?:^|\n)\s*\\item(?:\[[^\]]*\])?\s+/)
           .map((s) => s.trim())
           .filter(Boolean);
         blocks.push({
@@ -342,17 +387,30 @@ function parseLatexDocument(source: string): ParsedLatexDocument {
           items: items.length > 0 ? items : ["Butir pertama"],
           lineNumber: lineNum,
         });
-      } else if (envName.startsWith("equation") || envName.startsWith("align")) {
+      } else if (
+        /^(?:equation|align|gather|multline|eqnarray)\*?$/.test(envName)
+      ) {
         const label = extractBalancedCommandArg(inner, "label");
-        const formula = inner
-          .replace(/\\label\{[^}]*\}/g, "")
-          .trim();
+        const formula = inner.replace(/\\label\{[^}]*\}/g, "").trim();
         blocks.push({
           id: nextId("eq"),
           type: "equation",
+          envName,
           formula,
           label,
           numbered: !envName.endsWith("*"),
+          lineNumber: lineNum,
+        });
+      } else {
+        const optTitleM = new RegExp(
+          `\\\\begin\\{${escapedEnv}\\}\\[([^\\]]+)\\]`
+        ).exec(fullEnv);
+        blocks.push({
+          id: nextId("call"),
+          type: "callout",
+          envName,
+          title: optTitleM?.[1] ?? CALLOUT_LABELS[envName] ?? envName,
+          text: inner,
           lineNumber: lineNum,
         });
       }
@@ -360,22 +418,33 @@ function parseLatexDocument(source: string): ParsedLatexDocument {
       continue;
     }
 
-    // Display math \[ ... \]
-    if (trimmed.startsWith("\\[")) {
+    // Display math \[ ... \] or $$ ... $$
+    if (trimmed.startsWith("\\[") || trimmed.startsWith("$$")) {
       flushParagraph();
+      const isDollar = trimmed.startsWith("$$");
+      const closeTok = isDollar ? "$$" : "\\]";
       const mathLines = [rawLine];
-      while (i + 1 < lines.length && !lines[i].includes("\\]")) {
-        i++;
-        mathLines.push(lines[i]);
+      const alreadyClosed = isDollar
+        ? trimmed.length > 2 && trimmed.slice(2).includes("$$")
+        : trimmed.includes("\\]");
+
+      if (!alreadyClosed) {
+        while (i + 1 < lines.length && !lines[i + 1].includes(closeTok)) {
+          i++;
+          mathLines.push(lines[i]);
+        }
+        if (i + 1 < lines.length) {
+          i++;
+          mathLines.push(lines[i]);
+        }
       }
-      const formula = mathLines
-        .join("\n")
-        .replace(/^\s*\\\[/, "")
-        .replace(/\\\]\s*$/, "")
-        .trim();
+
+      const rawMath = mathLines.join("\n").trim();
+      const formula = rawMath.slice(2, rawMath.length - 2).trim();
       blocks.push({
         id: nextId("eq"),
         type: "equation",
+        envName: isDollar ? "$$" : "\\[",
         formula,
         label: "",
         numbered: false,
@@ -385,9 +454,9 @@ function parseLatexDocument(source: string): ParsedLatexDocument {
       continue;
     }
 
-    // Standalone structural commands (newpage, bibliography, lstinputlisting, addcontentsline, etc.)
+    // Standalone structural commands
     if (
-      /^\\(?:newpage|clearpage|pagebreak|tableofcontents|listoffigures|listoftables|bibliographystyle|bibliography|printbibliography|addcontentsline|lstinputlisting|input|include|vspace|hspace|noindent|appendix)\b/.test(
+      /^\\(?:newpage|clearpage|pagebreak|tableofcontents|listoffigures|listoftables|bibliographystyle|bibliography|printbibliography|addcontentsline|lstinputlisting|input|include|vspace|hspace|noindent|appendix|thispagestyle|pagestyle)\b/.test(
         trimmed
       )
     ) {
@@ -494,15 +563,18 @@ function serializeLatexDocument(doc: ParsedLatexDocument): string {
         break;
       }
       case "equation": {
-        if (b.numbered) {
+        if (b.envName === "\\[") {
+          serializedBlocks.push(`\\[\n  ${b.formula}\n\\]`);
+        } else if (b.envName === "$$") {
+          serializedBlocks.push(`$$\n  ${b.formula}\n$$`);
+        } else {
+          const env = b.envName || (b.numbered ? "equation" : "equation*");
           const labelLine = b.label.trim()
             ? `\n  \\label{${b.label.trim()}}`
             : "";
           serializedBlocks.push(
-            `\\begin{equation}\n  ${b.formula}${labelLine}\n\\end{equation}`
+            `\\begin{${env}}\n  ${b.formula}${labelLine}\n\\end{${env}}`
           );
-        } else {
-          serializedBlocks.push(`\\[\n  ${b.formula}\n\\]`);
         }
         break;
       }
@@ -512,6 +584,12 @@ function serializeLatexDocument(doc: ParsedLatexDocument): string {
           raw = replaceBalancedCommandArg(raw, "caption", b.caption);
         }
         serializedBlocks.push(raw);
+        break;
+      }
+      case "callout": {
+        serializedBlocks.push(
+          `\\begin{${b.envName}}\n${b.text}\n\\end{${b.envName}}`
+        );
         break;
       }
       case "raw": {
@@ -528,10 +606,6 @@ function serializeLatexDocument(doc: ParsedLatexDocument): string {
   return `${updatedPreamble}\n${bodyStr}\n\n${doc.postamble}`;
 }
 
-// ============================================================================
-// Auto-Growing Textarea for Seamless "Click & Type on Rendered PDF Page" Feel
-// ============================================================================
-
 function AutoResizeTextarea({
   value,
   onChange,
@@ -539,6 +613,7 @@ function AutoResizeTextarea({
   onBlur,
   placeholder,
   className,
+  autoFocus,
   textareaRef,
 }: {
   value: string;
@@ -547,6 +622,7 @@ function AutoResizeTextarea({
   onBlur?: () => void;
   placeholder?: string;
   className?: string;
+  autoFocus?: boolean;
   textareaRef?: React.RefObject<HTMLTextAreaElement>;
 }) {
   const internalRef = useRef<HTMLTextAreaElement>(null);
@@ -563,6 +639,7 @@ function AutoResizeTextarea({
     <textarea
       ref={ref}
       rows={1}
+      autoFocus={autoFocus}
       value={value}
       onChange={(e) => onChange(e.target.value)}
       onFocus={onFocus}
@@ -573,99 +650,8 @@ function AutoResizeTextarea({
   );
 }
 
-/**
- * Renders formatted academic prose (bold, italic, inline math, clickable citations)
- * when a paragraph is not actively focused, so the document looks like a rendered PDF!
- */
-function renderRenderedProse(
-  text: string,
-  onClickCite: (key: string) => void
-): React.ReactNode {
-  const cleaned = text.replace(/\n+/g, " ");
-  const parts = cleaned.split(
-    /(\\textbf\{[^{}]*\}|\\textit\{[^{}]*\}|\\emph\{[^{}]*\}|\\texttt\{[^{}]*\}|\\cite[a-z]*\*?(?:\[[^\]]*\])*\{[^{}]*\}|\\ref\{[^{}]*\}|\$[^$]+\$)/g
-  );
-  return parts.map((part, idx) => {
-    if (!part) return null;
-    const boldM = /^\\textbf\{([^{}]*)\}$/.exec(part);
-    if (boldM) {
-      return (
-        <strong key={idx} className="font-bold text-slate-950">
-          {boldM[1]}
-        </strong>
-      );
-    }
-    const italicM = /^\\(?:textit|emph)\{([^{}]*)\}$/.exec(part);
-    if (italicM) {
-      return (
-        <em key={idx} className="italic">
-          {italicM[1]}
-        </em>
-      );
-    }
-    const ttM = /^\\texttt\{([^{}]*)\}$/.exec(part);
-    if (ttM) {
-      return (
-        <code
-          key={idx}
-          className="rounded bg-slate-100 px-1 py-0.2 font-mono text-[12px] text-slate-800"
-        >
-          {ttM[1]}
-        </code>
-      );
-    }
-    const refM = /^\\ref\{([^{}]*)\}$/.exec(part);
-    if (refM) {
-      return (
-        <span
-          key={idx}
-          className="rounded bg-sky-50 px-1 font-sans text-[11px] font-semibold text-sky-700"
-        >
-          [{refM[1]}]
-        </span>
-      );
-    }
-    const citeM = /^\\cite[a-z]*\*?(?:\[[^\]]*\])*\{([^{}]*)\}$/.exec(part);
-    if (citeM) {
-      const keys = citeM[1]
-        .split(",")
-        .map((k) => k.trim())
-        .filter(Boolean);
-      return (
-        <span key={idx} className="inline-flex items-center gap-0.5 mx-0.5">
-          {keys.map((k) => (
-            <button
-              key={k}
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onClickCite(k);
-              }}
-              title={`Klik untuk AI Cek Sitasi [${k}] di PDF Sumber`}
-              className="inline-flex items-center gap-0.5 rounded bg-amber-100/90 border border-amber-300 px-1.5 py-0.2 font-sans text-[11px] font-semibold text-amber-900 hover:bg-amber-200 transition"
-            >
-              [{k}]
-            </button>
-          ))}
-        </span>
-      );
-    }
-    if (part.startsWith("$") && part.endsWith("$")) {
-      return (
-        <span
-          key={idx}
-          className="mx-0.5 rounded bg-slate-100/80 px-1 font-serif italic text-[13.5px] text-slate-900"
-        >
-          {part.slice(1, -1)}
-        </span>
-      );
-    }
-    return <React.Fragment key={idx}>{part}</React.Fragment>;
-  });
-}
-
 function parseTablePreviewRows(rawLatex: string): string[][] {
-  const tabM = /\\begin\{tabular\}\{[^}]*\}([\s\S]*?)\\end\{tabular\}/.exec(
+  const tabM = /\\begin\{tabular\*?\}(?:\{[^}]*\})?\{[^}]*\}([\s\S]*?)\\end\{tabular\*?\}/.exec(
     rawLatex
   );
   if (!tabM) return [];
@@ -678,17 +664,16 @@ function parseTablePreviewRows(rawLatex: string): string[][] {
         .map((cell) =>
           cell
             .replace(/\\multicolumn\{\d+\}\{[^}]*\}\{([^}]*)\}/g, "$1")
-            .replace(/\\(?:textbf|textit|emph|texttt)\{([^}]*)\}/g, "$1")
             .replace(/\s+/g, " ")
             .trim()
         )
     )
     .filter((cells) => cells.some((c) => c.length > 0))
-    .slice(0, 8);
+    .slice(0, 10);
 }
 
 // ============================================================================
-// Main Beginner-Friendly Visual Paper Editor Component
+// Main Beginner-Friendly Visual Paper Editor Component (Zero Raw Backslashes!)
 // ============================================================================
 
 interface VisualLatexEditorProps {
@@ -715,7 +700,22 @@ export default function VisualLatexEditor({
     [file.content]
   );
 
+  // Full document label->number map so \eqref{eq:log1p} renders as (1), \ref{tab:...} as 2, etc.
+  const labelMap = useMemo(
+    () => buildLabelNumberMap(file.content ?? ""),
+    [file.content]
+  );
+
   const [focusedBlockId, setFocusedBlockId] = useState<string | null>(null);
+  const [editingHeaderField, setEditingHeaderField] = useState<
+    "title" | "author" | "date" | null
+  >(null);
+  const [editingListItemKey, setEditingListItemKey] = useState<string | null>(
+    null
+  );
+  const [editingCaptionBlockId, setEditingCaptionBlockId] = useState<
+    string | null
+  >(null);
   const [editingTableRawId, setEditingTableRawId] = useState<string | null>(
     null
   );
@@ -750,7 +750,6 @@ export default function VisualLatexEditor({
       if (idx >= 0) {
         nextBlocks.splice(idx + 1, 0, newBlock);
       } else {
-        // Insert before bibliography if present, else at end
         const bibIdx = nextBlocks.findIndex(
           (b) =>
             b.type === "raw" &&
@@ -832,7 +831,6 @@ export default function VisualLatexEditor({
     setCiteSearch("");
   };
 
-  // Pre-compute automatic academic numbering (Sections 1, 1.1, Figures 1, Tables 1)
   const blockNumbers = useMemo(() => {
     let h1 = 0;
     let h2 = 0;
@@ -892,13 +890,27 @@ export default function VisualLatexEditor({
 
   const isDark = theme === "soft-dark";
 
+  const makeCiteVerifier = (text: string, lineNumber: number) => (key: string) => {
+    onVerifyCitation(
+      {
+        sentence: text,
+        citationKeys: [key],
+        activeKey: key,
+        startOffset: 0,
+        endOffset: text.length,
+        lineNumber,
+      },
+      key
+    );
+  };
+
   return (
     <div
       className={`flex flex-1 min-h-0 flex-col overflow-hidden ${
         isDark ? "bg-[#242b35]" : "bg-[#e5e2d9]"
       }`}
     >
-      {/* Beginner-Friendly Quick-Insert Bar (No LaTeX Memorization Needed!) */}
+      {/* Beginner-Friendly Quick-Insert Bar */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-subtle bg-panel px-3 py-1.5 text-[11px]">
         <div className="flex flex-wrap items-center gap-1">
           <span className="mr-1 hidden sm:inline text-[10.5px] font-semibold text-muted uppercase tracking-wide">
@@ -1000,7 +1012,8 @@ export default function VisualLatexEditor({
               insertBlockAfter(focusedBlockId, {
                 id: `eq-new-${Date.now()}`,
                 type: "equation",
-                formula: "E = mc^2",
+                envName: "equation",
+                formula: "x'_{ij} = \\log(1 + x_{ij})",
                 label: `eq:rumus_${Date.now().toString().slice(-3)}`,
                 numbered: true,
                 lineNumber: 1,
@@ -1043,49 +1056,105 @@ export default function VisualLatexEditor({
       </div>
 
       {/* Scrollable Rendered-PDF Paper Desk */}
-      <div className="flex-1 overflow-y-auto px-4 sm:px-8 py-6">
+      <div
+        onClick={() => {
+          setFocusedBlockId(null);
+          setEditingHeaderField(null);
+          setEditingListItemKey(null);
+          setEditingCaptionBlockId(null);
+          setCitePickerBlockId(null);
+        }}
+        className="flex-1 overflow-y-auto px-4 sm:px-8 py-6"
+      >
         {/* Realistic A4 Academic Paper Sheet */}
         <article
+          onClick={(e) => e.stopPropagation()}
           style={{
             fontFamily:
               'Georgia, "Times New Roman", Cambria, "Liberation Serif", serif',
           }}
           className="mx-auto w-full max-w-[794px] min-h-[1040px] rounded-sm bg-white text-[#1a1a1a] shadow-[0_10px_36px_rgba(0,0,0,0.32)] ring-1 ring-black/10 px-8 sm:px-14 py-12 space-y-5"
         >
-          {/* Paper Header: Editable Title, Author & Date (just like rendered LaTeX \maketitle) */}
+          {/* Paper Header: Rendered Title, Author & Date (click to edit, zero raw \) */}
           {parsedDoc.hasDocumentEnv && parsedDoc.hasTitleMacro && (
             <header className="text-center pb-5 mb-4 border-b border-slate-200 space-y-2">
-              <AutoResizeTextarea
-                value={parsedDoc.title}
-                onChange={(val) => commitDoc((d) => ({ ...d, title: val }))}
-                placeholder="Judul Dokumen Ilmiah..."
-                className="w-full resize-none bg-transparent text-center text-[22px] sm:text-[25px] font-bold leading-snug text-slate-950 outline-none rounded px-2 py-1 hover:bg-slate-50 focus:bg-emerald-50/40 focus:ring-1 focus:ring-emerald-400/60 transition"
-              />
-              <input
-                type="text"
-                value={parsedDoc.author}
-                onChange={(e) =>
-                  commitDoc((d) => ({ ...d, author: e.target.value }))
-                }
-                placeholder="Nama Penulis"
-                className="w-full bg-transparent text-center text-[14px] text-slate-700 outline-none rounded px-2 py-0.5 hover:bg-slate-50 focus:bg-emerald-50/40 focus:ring-1 focus:ring-emerald-400/60 transition"
-              />
-              <input
-                type="text"
-                value={parsedDoc.date}
-                onChange={(e) =>
-                  commitDoc((d) => ({ ...d, date: e.target.value }))
-                }
-                placeholder="\\today"
-                className="w-full bg-transparent text-center text-[12.5px] text-slate-500 outline-none rounded px-2 py-0.5 hover:bg-slate-50 focus:bg-emerald-50/40 focus:ring-1 focus:ring-emerald-400/60 transition"
-              />
+              {editingHeaderField === "title" ? (
+                <AutoResizeTextarea
+                  autoFocus
+                  value={parsedDoc.title}
+                  onBlur={() => setEditingHeaderField(null)}
+                  onChange={(val) => commitDoc((d) => ({ ...d, title: val }))}
+                  placeholder="Judul Dokumen Ilmiah..."
+                  className="w-full resize-none bg-emerald-50/40 text-center text-[22px] sm:text-[25px] font-bold leading-snug text-slate-950 outline-none rounded px-2 py-1 ring-1 ring-emerald-400/70"
+                />
+              ) : (
+                <div
+                  onClick={() => setEditingHeaderField("title")}
+                  title="Klik untuk mengedit judul"
+                  className="cursor-text rounded px-2 py-1 text-[22px] sm:text-[25px] font-bold leading-snug text-slate-950 hover:bg-slate-50 transition"
+                >
+                  <RenderedLatexProse
+                    text={parsedDoc.title || "Judul Dokumen Ilmiah"}
+                    labelMap={labelMap}
+                  />
+                </div>
+              )}
+
+              {editingHeaderField === "author" ? (
+                <input
+                  type="text"
+                  autoFocus
+                  value={parsedDoc.author}
+                  onBlur={() => setEditingHeaderField(null)}
+                  onChange={(e) =>
+                    commitDoc((d) => ({ ...d, author: e.target.value }))
+                  }
+                  placeholder="Nama Penulis"
+                  className="w-full bg-emerald-50/40 text-center text-[14px] text-slate-700 outline-none rounded px-2 py-0.5 ring-1 ring-emerald-400/70"
+                />
+              ) : (
+                <div
+                  onClick={() => setEditingHeaderField("author")}
+                  title="Klik untuk mengedit penulis"
+                  className="cursor-text rounded px-2 py-0.5 text-[14px] text-slate-700 hover:bg-slate-50 transition"
+                >
+                  <RenderedLatexProse
+                    text={parsedDoc.author || "Nama Penulis"}
+                    labelMap={labelMap}
+                  />
+                </div>
+              )}
+
+              {editingHeaderField === "date" ? (
+                <input
+                  type="text"
+                  autoFocus
+                  value={parsedDoc.date}
+                  onBlur={() => setEditingHeaderField(null)}
+                  onChange={(e) =>
+                    commitDoc((d) => ({ ...d, date: e.target.value }))
+                  }
+                  placeholder="Tanggal"
+                  className="w-full bg-emerald-50/40 text-center text-[12.5px] text-slate-500 outline-none rounded px-2 py-0.5 ring-1 ring-emerald-400/70"
+                />
+              ) : (
+                <div
+                  onClick={() => setEditingHeaderField("date")}
+                  title="Klik untuk mengedit tanggal"
+                  className="cursor-text rounded px-2 py-0.5 text-[12.5px] text-slate-500 hover:bg-slate-50 transition"
+                >
+                  <RenderedLatexProse
+                    text={parsedDoc.date || "\\today"}
+                    labelMap={labelMap}
+                  />
+                </div>
+              )}
             </header>
           )}
 
-          {/* Empty Paper Onboarding Prompt for Beginners */}
-          {parsedDoc.blocks.filter(
-            (b) => !(b.type === "raw" && !b.summary)
-          ).length === 0 && (
+          {/* Empty Paper Onboarding Prompt */}
+          {parsedDoc.blocks.filter((b) => !(b.type === "raw" && !b.summary))
+            .length === 0 && (
             <div className="my-12 rounded-xl border-2 border-dashed border-slate-200 bg-slate-50/70 p-8 text-center font-sans space-y-3">
               <Sparkles className="w-7 h-7 text-emerald-600 mx-auto" />
               <div className="text-sm font-bold text-slate-800">
@@ -1101,7 +1170,6 @@ export default function VisualLatexEditor({
 
           {/* Rendered Academic Document Blocks */}
           {parsedDoc.blocks.map((block) => {
-            // Keep pure comment blocks intact in serialized LaTeX without cluttering the visual PDF page
             if (block.type === "raw" && !block.summary) {
               return null;
             }
@@ -1147,7 +1215,7 @@ export default function VisualLatexEditor({
               </div>
             );
 
-            // 1. HEADING (Section / Subsection / Subsubsection)
+            // 1. HEADING (Rendered clean serif with italics/math, click to edit!)
             if (block.type === "heading") {
               const sizeCls =
                 block.level === 1
@@ -1163,7 +1231,7 @@ export default function VisualLatexEditor({
                   className={`group relative flex items-baseline gap-2.5 rounded-md px-2 py-1 -mx-2 transition ${
                     isFocused
                       ? "bg-emerald-50/40 ring-1 ring-emerald-400/60"
-                      : "hover:bg-slate-50"
+                      : "hover:bg-slate-50 cursor-text"
                   }`}
                 >
                   {autoNum && (
@@ -1171,19 +1239,28 @@ export default function VisualLatexEditor({
                       {autoNum}
                     </span>
                   )}
-                  <input
-                    type="text"
-                    value={block.text}
-                    onFocus={() => setFocusedBlockId(block.id)}
-                    onChange={(e) =>
-                      updateBlock(block.id, (b) =>
-                        b.type === "heading"
-                          ? { ...b, text: e.target.value }
-                          : b
-                      )
-                    }
-                    className={`flex-1 min-w-0 bg-transparent outline-none ${sizeCls}`}
-                  />
+                  {isFocused ? (
+                    <input
+                      type="text"
+                      autoFocus
+                      value={block.text}
+                      onChange={(e) =>
+                        updateBlock(block.id, (b) =>
+                          b.type === "heading"
+                            ? { ...b, text: e.target.value }
+                            : b
+                        )
+                      }
+                      className={`flex-1 min-w-0 bg-transparent outline-none ${sizeCls}`}
+                    />
+                  ) : (
+                    <div className={`flex-1 min-w-0 ${sizeCls}`}>
+                      <RenderedLatexProse
+                        text={block.text}
+                        labelMap={labelMap}
+                      />
+                    </div>
+                  )}
                   <div className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition shrink-0">
                     {renderBlockControls()}
                   </div>
@@ -1200,7 +1277,7 @@ export default function VisualLatexEditor({
                   className={`group relative mx-4 sm:mx-8 my-3 rounded-lg px-5 py-4 transition ${
                     isFocused
                       ? "bg-emerald-50/40 ring-1 ring-emerald-400/60"
-                      : "bg-slate-50/70 hover:bg-slate-50"
+                      : "bg-slate-50/70 hover:bg-slate-50 cursor-text"
                   }`}
                 >
                   <div className="flex items-center justify-between mb-1.5">
@@ -1212,35 +1289,35 @@ export default function VisualLatexEditor({
                       {renderBlockControls()}
                     </div>
                   </div>
-                  <AutoResizeTextarea
-                    value={block.text}
-                    onFocus={() => setFocusedBlockId(block.id)}
-                    onChange={(val) =>
-                      updateBlock(block.id, (b) =>
-                        b.type === "abstract" ? { ...b, text: val } : b
-                      )
-                    }
-                    className="w-full resize-none bg-transparent text-[13px] leading-relaxed text-justify text-slate-800 outline-none"
-                  />
+                  {isFocused ? (
+                    <AutoResizeTextarea
+                      autoFocus
+                      value={block.text}
+                      onChange={(val) =>
+                        updateBlock(block.id, (b) =>
+                          b.type === "abstract" ? { ...b, text: val } : b
+                        )
+                      }
+                      className="w-full resize-none bg-transparent text-[13px] leading-relaxed text-justify text-slate-800 outline-none"
+                    />
+                  ) : (
+                    <RenderedLatexProse
+                      text={block.text}
+                      labelMap={labelMap}
+                      onClickCite={makeCiteVerifier(
+                        block.text,
+                        block.lineNumber
+                      )}
+                      className="text-[13px] leading-relaxed text-justify text-slate-800"
+                    />
+                  )}
                 </div>
               );
             }
 
-            // 3. PARAGRAPH (Rendered PDF prose + Click to Edit + Inline Beginner Formatting & Citation Picker)
+            // 3. PARAGRAPH (Full KaTeX + Zero Backslashes + Click to Edit + Live Math Preview!)
             if (block.type === "paragraph") {
-              const handleVisualCite = (key: string) => {
-                onVerifyCitation(
-                  {
-                    sentence: block.text,
-                    citationKeys: [key],
-                    activeKey: key,
-                    startOffset: 0,
-                    endOffset: block.text.length,
-                    lineNumber: block.lineNumber,
-                  },
-                  key
-                );
-              };
+              const hasMathOrFormat = /[\$\\]/.test(block.text);
 
               return (
                 <div
@@ -1252,7 +1329,6 @@ export default function VisualLatexEditor({
                       : "hover:bg-slate-50/90 cursor-text"
                   }`}
                 >
-                  {/* Floating Inline Formatting Mini-Bar when editing this paragraph */}
                   {isFocused && (
                     <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5 rounded-md border border-slate-200 bg-white px-2 py-1 shadow-xs font-sans text-[11px]">
                       <div className="flex flex-wrap items-center gap-1">
@@ -1268,7 +1344,6 @@ export default function VisualLatexEditor({
                               "teks tebal"
                             )
                           }
-                          title="Tebal"
                           className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-slate-700 hover:bg-slate-100 font-semibold"
                         >
                           <Bold className="w-3 h-3" />
@@ -1286,7 +1361,6 @@ export default function VisualLatexEditor({
                               "teks miring"
                             )
                           }
-                          title="Miring"
                           className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-slate-700 hover:bg-slate-100"
                         >
                           <Italic className="w-3 h-3" />
@@ -1304,14 +1378,12 @@ export default function VisualLatexEditor({
                               "x^2"
                             )
                           }
-                          title="Rumus singkat"
                           className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-slate-700 hover:bg-slate-100"
                         >
                           <Omega className="w-3 h-3" />
                           <span>Rumus</span>
                         </button>
 
-                        {/* Searchable Beginner Citation Picker */}
                         <div className="relative">
                           <button
                             type="button"
@@ -1387,27 +1459,52 @@ export default function VisualLatexEditor({
                   )}
 
                   {isFocused ? (
-                    <AutoResizeTextarea
-                      textareaRef={activeParaRef}
-                      value={block.text}
-                      onChange={(val) =>
-                        updateBlock(block.id, (b) =>
-                          b.type === "paragraph" ? { ...b, text: val } : b
-                        )
-                      }
-                      placeholder="Ketik isi paragraf di sini..."
-                      className="w-full resize-none bg-transparent text-[14.5px] leading-[1.75] text-justify text-slate-900 outline-none"
-                    />
+                    <div className="space-y-2">
+                      <AutoResizeTextarea
+                        autoFocus
+                        textareaRef={activeParaRef}
+                        value={block.text}
+                        onChange={(val) =>
+                          updateBlock(block.id, (b) =>
+                            b.type === "paragraph" ? { ...b, text: val } : b
+                          )
+                        }
+                        placeholder="Ketik isi paragraf di sini..."
+                        className="w-full resize-none rounded bg-white/80 p-1.5 text-[14px] leading-[1.7] text-slate-900 outline-none ring-1 ring-slate-200"
+                      />
+                      {hasMathOrFormat && (
+                        <div className="rounded-md border border-emerald-200 bg-white px-3 py-2">
+                          <div className="mb-1 font-sans text-[10px] font-semibold uppercase tracking-wide text-emerald-700">
+                            Pratinjau Hasil Render
+                          </div>
+                          <RenderedLatexProse
+                            text={block.text}
+                            labelMap={labelMap}
+                            onClickCite={makeCiteVerifier(
+                              block.text,
+                              block.lineNumber
+                            )}
+                            className="text-[14.5px] leading-[1.75] text-justify text-slate-900"
+                          />
+                        </div>
+                      )}
+                    </div>
                   ) : (
-                    <p className="text-[14.5px] leading-[1.75] text-justify text-slate-900">
-                      {renderRenderedProse(block.text, handleVisualCite)}
-                    </p>
+                    <RenderedLatexProse
+                      text={block.text}
+                      labelMap={labelMap}
+                      onClickCite={makeCiteVerifier(
+                        block.text,
+                        block.lineNumber
+                      )}
+                      className="text-[14.5px] leading-[1.75] text-justify text-slate-900"
+                    />
                   )}
                 </div>
               );
             }
 
-            // 4. FIGURE — BOUNDING BOX ONLY (Per User Requirement #2!)
+            // 4. FIGURE — BOUNDING BOX ONLY (Clean dashed box + Rendered Caption!)
             if (block.type === "figure") {
               const widthPct = block.width.includes("0.5")
                 ? "55%"
@@ -1418,6 +1515,7 @@ export default function VisualLatexEditor({
                 : block.width.includes("1.0") || block.width === "\\textwidth"
                 ? "100%"
                 : "85%";
+              const isEditingCap = editingCaptionBlockId === block.id;
 
               return (
                 <figure
@@ -1433,7 +1531,7 @@ export default function VisualLatexEditor({
                     {renderBlockControls()}
                   </div>
 
-                  {/* Clean Academic Dashed Bounding Box (NO heavy image rendering) */}
+                  {/* Academic Dashed Bounding Box */}
                   <div
                     style={{ width: widthPct }}
                     className="mx-auto flex min-h-[150px] flex-col items-center justify-center gap-2.5 rounded-lg border-2 border-dashed border-slate-300 bg-slate-50/90 px-5 py-6 text-center font-sans transition-all"
@@ -1450,7 +1548,6 @@ export default function VisualLatexEditor({
                       </div>
                     </div>
 
-                    {/* Beginner Controls: Pick project image & adjust paper width */}
                     <div
                       onClick={(e) => e.stopPropagation()}
                       className="mt-1 flex flex-wrap items-center justify-center gap-2 text-[11px]"
@@ -1534,31 +1631,47 @@ export default function VisualLatexEditor({
                     </div>
                   </div>
 
-                  {/* Editable Academic Caption under Bounding Box */}
-                  <figcaption className="mt-2.5 flex items-baseline justify-center gap-1.5 text-center text-[13px] text-slate-700">
+                  {/* Rendered Caption (click to edit, zero raw \) */}
+                  <figcaption
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setFocusedBlockId(block.id);
+                      setEditingCaptionBlockId(block.id);
+                    }}
+                    className="mt-2.5 flex items-baseline justify-center gap-1.5 text-center text-[13px] text-slate-700 cursor-text"
+                  >
                     <span className="font-bold shrink-0">
                       Gambar {autoNum || ""}:
                     </span>
-                    <input
-                      type="text"
-                      value={block.caption}
-                      onFocus={() => setFocusedBlockId(block.id)}
-                      onChange={(e) =>
-                        updateBlock(block.id, (b) =>
-                          b.type === "figure"
-                            ? { ...b, caption: e.target.value }
-                            : b
-                        )
-                      }
-                      placeholder="Tulis keterangan gambar di sini..."
-                      className="min-w-[220px] max-w-lg flex-1 bg-transparent text-center outline-none rounded px-1.5 py-0.5 hover:bg-slate-100 focus:bg-white focus:ring-1 focus:ring-emerald-400"
-                    />
+                    {isEditingCap ? (
+                      <input
+                        type="text"
+                        autoFocus
+                        value={block.caption}
+                        onBlur={() => setEditingCaptionBlockId(null)}
+                        onChange={(e) =>
+                          updateBlock(block.id, (b) =>
+                            b.type === "figure"
+                              ? { ...b, caption: e.target.value }
+                              : b
+                          )
+                        }
+                        placeholder="Tulis keterangan gambar di sini..."
+                        className="min-w-[220px] max-w-lg flex-1 bg-white text-center outline-none rounded px-1.5 py-0.5 ring-1 ring-emerald-400"
+                      />
+                    ) : (
+                      <RenderedLatexProse
+                        text={block.caption || "Klik untuk menambahkan keterangan gambar..."}
+                        labelMap={labelMap}
+                        className="inline"
+                      />
+                    )}
                   </figcaption>
                 </figure>
               );
             }
 
-            // 5. BULLET / NUMBERED LIST
+            // 5. BULLET / NUMBERED LIST (Each item renders full KaTeX & formatting, click to edit!)
             if (block.type === "list") {
               return (
                 <div
@@ -1581,17 +1694,17 @@ export default function VisualLatexEditor({
                             : b
                         );
                       }}
-                      className="inline-flex items-center gap-1 rounded bg-slate-100 px-2 py-0.5 text-[10.5px] font-medium text-slate-600 hover:bg-slate-200"
+                      className="inline-flex items-center gap-1 rounded bg-slate-100 px-2 py-0.5 text-[10.5px] font-medium text-slate-600 hover:bg-slate-200 opacity-0 group-hover:opacity-100 transition"
                     >
                       {block.ordered ? (
                         <>
                           <ListOrdered className="w-3 h-3" />
-                          <span>Daftar Bernomor</span>
+                          <span>Bernomor</span>
                         </>
                       ) : (
                         <>
                           <List className="w-3 h-3" />
-                          <span>Daftar Butir</span>
+                          <span>Butir</span>
                         </>
                       )}
                     </button>
@@ -1600,139 +1713,255 @@ export default function VisualLatexEditor({
                     </div>
                   </div>
 
-                  <div className="space-y-1.5 pl-4">
-                    {block.items.map((itemText, idx) => (
-                      <div key={idx} className="flex items-baseline gap-2">
-                        <span className="text-[13.5px] font-semibold text-slate-600 select-none shrink-0 w-4 text-right">
-                          {block.ordered ? `${idx + 1}.` : "•"}
-                        </span>
-                        <AutoResizeTextarea
-                          value={itemText}
-                          onFocus={() => setFocusedBlockId(block.id)}
-                          onChange={(val) =>
-                            updateBlock(block.id, (b) => {
-                              if (b.type !== "list") return b;
-                              const nextItems = [...b.items];
-                              nextItems[idx] = val;
-                              return { ...b, items: nextItems };
-                            })
-                          }
-                          className="flex-1 resize-none bg-transparent text-[14px] leading-relaxed text-slate-900 outline-none"
-                        />
-                        {block.items.length > 1 && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              updateBlock(block.id, (b) =>
-                                b.type === "list"
-                                  ? {
-                                      ...b,
-                                      items: b.items.filter(
-                                        (_, j) => j !== idx
-                                      ),
-                                    }
-                                  : b
-                              )
-                            }
-                            className="p-0.5 text-slate-300 hover:text-rose-500 font-sans"
-                            title="Hapus butir"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                          </button>
-                        )}
-                      </div>
-                    ))}
-                    <button
-                      type="button"
-                      onClick={() =>
-                        updateBlock(block.id, (b) =>
-                          b.type === "list"
-                            ? { ...b, items: [...b.items, "Poin baru..."] }
-                            : b
-                        )
-                      }
-                      className="mt-1 ml-6 inline-flex items-center gap-1 rounded px-2 py-0.5 font-sans text-[11px] font-medium text-emerald-700 hover:bg-emerald-50"
-                    >
-                      <Plus className="w-3 h-3" />
-                      <span>Tambah Poin</span>
-                    </button>
-                  </div>
-                </div>
-              );
-            }
+                  <div className="space-y-2 pl-4">
+                    {block.items.map((itemText, idx) => {
+                      const itemKey = `${block.id}:${idx}`;
+                      const isEditingThisItem = editingListItemKey === itemKey;
+                      return (
+                        <div
+                          key={idx}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setFocusedBlockId(block.id);
+                            setEditingListItemKey(itemKey);
+                          }}
+                          className="flex items-baseline gap-2.5"
+                        >
+                          <span className="text-[14px] font-semibold text-slate-700 select-none shrink-0 w-4 text-right">
+                            {block.ordered ? `${idx + 1}.` : "•"}
+                          </span>
 
-            // 6. EQUATION BOX (with beginner math symbol chips)
-            if (block.type === "equation") {
-              return (
-                <div
-                  key={block.id}
-                  onClick={() => setFocusedBlockId(block.id)}
-                  className={`group relative my-3 rounded-lg border px-4 py-3 transition ${
-                    isFocused
-                      ? "border-emerald-400 bg-emerald-50/25"
-                      : "border-slate-200 bg-slate-50/70 hover:border-slate-300"
-                  }`}
-                >
-                  <div className="flex items-center justify-between mb-1.5 font-sans">
-                    <span className="text-[10.5px] font-semibold uppercase tracking-wide text-slate-500">
-                      Persamaan Matematika {autoNum || ""}
-                    </span>
-                    <div className="flex items-center gap-1">
-                      {isFocused &&
-                        (
-                          [
-                            ["\\frac{a}{b}", "a/b"],
-                            ["\\sum_{i=1}^{n}", "Σ"],
-                            ["\\sqrt{x}", "√x"],
-                            ["x^{2}", "x²"],
-                            ["\\alpha", "α"],
-                            ["\\pm", "±"],
-                          ] as const
-                        ).map(([sym, lbl]) => (
-                          <button
-                            key={lbl}
-                            type="button"
-                            onMouseDown={(e) => e.preventDefault()}
-                            onClick={() =>
-                              updateBlock(block.id, (b) =>
-                                b.type === "equation"
-                                  ? { ...b, formula: `${b.formula} ${sym}`.trim() }
-                                  : b
-                              )
-                            }
-                            className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10.5px] text-slate-700 hover:bg-slate-100"
-                          >
-                            {lbl}
-                          </button>
-                        ))}
-                      {renderBlockControls()}
-                    </div>
-                  </div>
-                  <div className="flex items-center justify-between gap-4">
-                    <AutoResizeTextarea
-                      value={block.formula}
-                      onFocus={() => setFocusedBlockId(block.id)}
-                      onChange={(val) =>
-                        updateBlock(block.id, (b) =>
-                          b.type === "equation" ? { ...b, formula: val } : b
-                        )
-                      }
-                      className="flex-1 resize-none bg-transparent text-center font-mono text-[13.5px] text-slate-900 outline-none"
-                    />
-                    {autoNum && (
-                      <span className="text-sm text-slate-500 shrink-0">
-                        {autoNum}
-                      </span>
+                          {isEditingThisItem ? (
+                            <AutoResizeTextarea
+                              autoFocus
+                              value={itemText}
+                              onBlur={() => setEditingListItemKey(null)}
+                              onChange={(val) =>
+                                updateBlock(block.id, (b) => {
+                                  if (b.type !== "list") return b;
+                                  const nextItems = [...b.items];
+                                  nextItems[idx] = val;
+                                  return { ...b, items: nextItems };
+                                })
+                              }
+                              className="flex-1 resize-none rounded bg-white px-1.5 py-0.5 text-[14px] leading-relaxed text-slate-900 outline-none ring-1 ring-emerald-400"
+                            />
+                          ) : (
+                            <div className="flex-1 min-w-0 cursor-text">
+                              <RenderedLatexProse
+                                text={itemText}
+                                labelMap={labelMap}
+                                onClickCite={makeCiteVerifier(
+                                  itemText,
+                                  block.lineNumber
+                                )}
+                                className="text-[14.5px] leading-[1.7] text-justify text-slate-900"
+                              />
+                            </div>
+                          )}
+
+                          {block.items.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                updateBlock(block.id, (b) =>
+                                  b.type === "list"
+                                    ? {
+                                        ...b,
+                                        items: b.items.filter(
+                                          (_, j) => j !== idx
+                                        ),
+                                      }
+                                    : b
+                                );
+                              }}
+                              className="p-0.5 text-slate-300 opacity-0 group-hover:opacity-100 hover:text-rose-500 font-sans transition"
+                              title="Hapus butir"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                    {isFocused && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          updateBlock(block.id, (b) =>
+                            b.type === "list"
+                              ? { ...b, items: [...b.items, "Poin baru..."] }
+                              : b
+                          );
+                        }}
+                        className="mt-1 ml-6 inline-flex items-center gap-1 rounded px-2 py-0.5 font-sans text-[11px] font-medium text-emerald-700 hover:bg-emerald-50"
+                      >
+                        <Plus className="w-3 h-3" />
+                        <span>Tambah Poin</span>
+                      </button>
                     )}
                   </div>
                 </div>
               );
             }
 
-            // 7. ACADEMIC TABLE CARD (Visual Grid Preview + Editable Caption + Safe Raw Editor)
+            // 6. EQUATION BLOCK (Real Publication-Grade KaTeX Render! Click to edit formula)
+            if (block.type === "equation") {
+              return (
+                <div
+                  key={block.id}
+                  onClick={() => setFocusedBlockId(block.id)}
+                  className={`group relative my-3 rounded-lg px-4 py-2.5 transition ${
+                    isFocused
+                      ? "border border-emerald-400 bg-emerald-50/25"
+                      : "border border-transparent hover:border-slate-200 hover:bg-slate-50/60 cursor-pointer"
+                  }`}
+                >
+                  {/* Real KaTeX Rendered Display Equation (Identical to PDF!) */}
+                  <div className="flex items-center justify-between gap-4">
+                    <span className="w-10 shrink-0" />
+                    <KatexMath
+                      formula={block.formula}
+                      displayMode={true}
+                      className="flex-1 text-center"
+                    />
+                    <span className="w-10 shrink-0 text-right text-sm text-slate-600 select-none">
+                      {autoNum || ""}
+                    </span>
+                  </div>
+
+                  {/* Clean Formula Editor Drawer ONLY when clicked/focused */}
+                  {isFocused && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="mt-3 rounded-lg border border-slate-200 bg-white p-2.5 font-sans space-y-2 shadow-xs"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <span className="text-[10.5px] font-semibold text-emerald-700">
+                          Edit Rumus Matematika (pratinjau langsung di atas)
+                        </span>
+                        <div className="flex flex-wrap items-center gap-1">
+                          {(
+                            [
+                              ["\\frac{a}{b}", "a/b"],
+                              ["\\sum_{i=1}^{n}", "Σ"],
+                              ["\\sqrt{x}", "√x"],
+                              ["x^{2}", "x²"],
+                              ["x_{ij}", "xᵢⱼ"],
+                              ["\\log(1 + x)", "log"],
+                              ["\\dots", "…"],
+                              ["\\alpha", "α"],
+                              ["\\pm", "±"],
+                            ] as const
+                          ).map(([sym, lbl]) => (
+                            <button
+                              key={lbl}
+                              type="button"
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() =>
+                                updateBlock(block.id, (b) =>
+                                  b.type === "equation"
+                                    ? {
+                                        ...b,
+                                        formula: `${b.formula} ${sym}`.trim(),
+                                      }
+                                    : b
+                                )
+                              }
+                              className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10.5px] text-slate-700 hover:bg-emerald-50 hover:border-emerald-300"
+                            >
+                              {lbl}
+                            </button>
+                          ))}
+                          {renderBlockControls()}
+                        </div>
+                      </div>
+
+                      <AutoResizeTextarea
+                        autoFocus
+                        value={block.formula}
+                        onChange={(val) =>
+                          updateBlock(block.id, (b) =>
+                            b.type === "equation" ? { ...b, formula: val } : b
+                          )
+                        }
+                        className="w-full resize-none rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-emerald-500"
+                      />
+                    </div>
+                  )}
+                </div>
+              );
+            }
+
+            // 7. ACADEMIC CALLOUTS (Theorem, Lemma, Definition, Proof, Quote, Center)
+            if (block.type === "callout") {
+              const isCentered = block.envName === "center";
+              return (
+                <div
+                  key={block.id}
+                  onClick={() => setFocusedBlockId(block.id)}
+                  className={`group relative my-3 rounded-lg px-4 py-2.5 transition ${
+                    isCentered
+                      ? "text-center"
+                      : "border-l-4 border-slate-300 bg-slate-50/70"
+                  } ${
+                    isFocused
+                      ? "ring-1 ring-emerald-400 bg-emerald-50/25"
+                      : "hover:bg-slate-50 cursor-text"
+                  }`}
+                >
+                  <div className="flex items-center justify-between mb-1">
+                    {block.title ? (
+                      <span className="text-[13.5px] font-bold text-slate-900">
+                        {block.title}.
+                      </span>
+                    ) : (
+                      <span />
+                    )}
+                    <div className="opacity-0 group-hover:opacity-100 transition">
+                      {renderBlockControls()}
+                    </div>
+                  </div>
+
+                  {isFocused ? (
+                    <AutoResizeTextarea
+                      autoFocus
+                      value={block.text}
+                      onChange={(val) =>
+                        updateBlock(block.id, (b) =>
+                          b.type === "callout" ? { ...b, text: val } : b
+                        )
+                      }
+                      className="w-full resize-none bg-transparent text-[14px] leading-relaxed text-slate-900 outline-none"
+                    />
+                  ) : (
+                    <RenderedLatexProse
+                      text={block.text}
+                      labelMap={labelMap}
+                      onClickCite={makeCiteVerifier(
+                        block.text,
+                        block.lineNumber
+                      )}
+                      className={`text-[14px] leading-relaxed text-slate-900 ${
+                        block.envName === "theorem" ||
+                        block.envName === "lemma" ||
+                        block.envName === "proposition"
+                          ? "italic"
+                          : ""
+                      }`}
+                    />
+                  )}
+                </div>
+              );
+            }
+
+            // 8. ACADEMIC TABLE (Rendered Caption + Rendered Cells with KaTeX & Zero Raw \)
             if (block.type === "table") {
               const rows = parseTablePreviewRows(block.rawLatex);
               const isEditingRaw = editingTableRawId === block.id;
+              const isEditingCap = editingCaptionBlockId === block.id;
               return (
                 <div
                   key={block.id}
@@ -1743,33 +1972,51 @@ export default function VisualLatexEditor({
                       : "border-slate-200 bg-white hover:border-slate-300"
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2 mb-2 font-sans">
-                    <div className="flex items-baseline gap-1.5 flex-1 min-w-0">
-                      <span className="text-xs font-bold text-slate-800 shrink-0">
+                  <div className="flex items-center justify-between gap-2 mb-2.5">
+                    <div
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setFocusedBlockId(block.id);
+                        setEditingCaptionBlockId(block.id);
+                      }}
+                      className="flex items-baseline gap-1.5 flex-1 min-w-0 cursor-text text-[13px] text-slate-800"
+                    >
+                      <span className="font-bold shrink-0">
                         Tabel {autoNum || ""}:
                       </span>
-                      <input
-                        type="text"
-                        value={block.caption}
-                        onChange={(e) =>
-                          updateBlock(block.id, (b) =>
-                            b.type === "table"
-                              ? { ...b, caption: e.target.value }
-                              : b
-                          )
-                        }
-                        placeholder="Judul tabel..."
-                        className="flex-1 min-w-0 bg-transparent text-xs text-slate-700 outline-none rounded px-1 py-0.5 hover:bg-slate-100 focus:bg-white focus:ring-1 focus:ring-emerald-400"
-                      />
+                      {isEditingCap ? (
+                        <input
+                          type="text"
+                          autoFocus
+                          value={block.caption}
+                          onBlur={() => setEditingCaptionBlockId(null)}
+                          onChange={(e) =>
+                            updateBlock(block.id, (b) =>
+                              b.type === "table"
+                                ? { ...b, caption: e.target.value }
+                                : b
+                            )
+                          }
+                          placeholder="Judul tabel..."
+                          className="flex-1 min-w-0 bg-white text-[13px] text-slate-800 outline-none rounded px-1.5 py-0.5 ring-1 ring-emerald-400"
+                        />
+                      ) : (
+                        <RenderedLatexProse
+                          text={block.caption || "Judul tabel..."}
+                          labelMap={labelMap}
+                          className="inline"
+                        />
+                      )}
                     </div>
-                    <div className="flex items-center gap-1 shrink-0">
+                    <div className="flex items-center gap-1 shrink-0 font-sans">
                       <button
                         type="button"
-                        onClick={() =>
+                        onClick={(e) => {
+                          e.stopPropagation();
                           setEditingTableRawId((p) =>
                             p === block.id ? null : block.id
-                          )
-                        }
+                          );
+                        }}
                         className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10.5px] font-medium text-slate-600 hover:bg-slate-100"
                       >
                         {isEditingRaw ? "Tutup Kode" : "Edit Isi Tabel"}
@@ -1793,23 +2040,26 @@ export default function VisualLatexEditor({
                     />
                   ) : rows.length > 0 ? (
                     <div className="overflow-x-auto">
-                      <table className="w-full border-collapse text-[12px] border-y-2 border-slate-800">
+                      <table className="w-full border-collapse text-[12.5px] border-y-2 border-slate-800">
                         <tbody>
                           {rows.map((cells, rIdx) => (
                             <tr
                               key={rIdx}
                               className={
                                 rIdx === 0
-                                  ? "border-b border-slate-400 font-bold bg-slate-50"
+                                  ? "border-b border-slate-500 font-bold bg-slate-50"
                                   : "border-b border-slate-100"
                               }
                             >
                               {cells.map((c, cIdx) => (
                                 <td
                                   key={cIdx}
-                                  className="px-2.5 py-1.5 text-slate-800"
+                                  className="px-2.5 py-1.5 text-slate-900"
                                 >
-                                  {c}
+                                  <RenderedLatexProse
+                                    text={c}
+                                    labelMap={labelMap}
+                                  />
                                 </td>
                               ))}
                             </tr>
@@ -1819,14 +2069,15 @@ export default function VisualLatexEditor({
                     </div>
                   ) : (
                     <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50 py-4 text-center font-sans text-xs text-slate-500">
-                      Bounding Box Tabel LaTeX (klik <strong>Edit Isi Tabel</strong> untuk mengubah baris/kolom)
+                      Bounding Box Tabel (klik <strong>Edit Isi Tabel</strong>{" "}
+                      untuk mengubah baris/kolom)
                     </div>
                   )}
                 </div>
               );
             }
 
-            // 8. SPECIAL LATEX MARKERS (\newpage, \bibliography, \lstinputlisting, etc.)
+            // 9. CLEAN ACADEMIC STRUCTURAL MARKERS (Zero raw backslashes!)
             return (
               <div
                 key={block.id}
