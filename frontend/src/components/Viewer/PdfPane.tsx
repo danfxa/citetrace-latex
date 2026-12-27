@@ -16,6 +16,7 @@ import {
   FolderKanban,
   Loader2,
   Play,
+  Presentation,
   RefreshCw,
   Star,
   X,
@@ -69,6 +70,8 @@ interface PdfPaneProps {
   verification: CitationVerifyResponse | null;
   verificationError: string | null;
   onInsertParaphrase?: (latexText: string, citationKey: string) => void;
+  isPresentationFile?: boolean;
+  onOpenPresentationMode?: () => void;
 }
 
 export default function PdfPane({
@@ -98,6 +101,8 @@ export default function PdfPane({
   verification,
   verificationError,
   onInsertParaphrase,
+  isPresentationFile = false,
+  onOpenPresentationMode,
 }: PdfPaneProps) {
   const quickPdfInputRef = useRef<HTMLInputElement>(null);
   const splitContainerRef = useRef<HTMLDivElement>(null);
@@ -444,6 +449,19 @@ export default function PdfPane({
               </span>
             )}
           </button>
+
+          {/* Interactive Full-View Presentation Mode Button for Beamer Decks */}
+          {isPresentationFile && onOpenPresentationMode && (
+            <button
+              type="button"
+              onClick={onOpenPresentationMode}
+              title="Buka Mode Presentasi Full View & Interaktif (Beamer)"
+              className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 hover:bg-indigo-500 px-2.5 py-1 text-[11px] font-semibold text-white shadow-2xs transition shrink-0"
+            >
+              <Presentation className="w-3.5 h-3.5" />
+              <span className="hidden xl:inline">Presentasi</span>
+            </button>
+          )}
         </div>
 
         {/* Right Compact Mode Switcher: Compiled | Source PDF (AI) | Split */}

@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import {
   CollaboratorRole,
+  InviteRole,
   ProjectInviteToken,
   ProjectMember,
 } from "@/types/project";
@@ -27,7 +28,7 @@ interface CollaborationModalProps {
   clientUserId: string;
   currentUserName: string;
   onChangeUserName: (name: string) => void;
-  onJoinedProject: (projectId: string, role: "editor" | "viewer") => void;
+  onJoinedProject: (projectId: string, role: InviteRole) => void;
 }
 
 export default function CollaborationModal({
@@ -49,7 +50,7 @@ export default function CollaborationModal({
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   // Form Buat Token Baru
-  const [inviteRole, setInviteRole] = useState<"editor" | "viewer">("editor");
+  const [inviteRole, setInviteRole] = useState<InviteRole>("editor");
   const [expiresInHours, setExpiresInHours] = useState<number>(24 * 7);
   const [maxUses, setMaxUses] = useState<number>(10);
   const [isGenerating, setIsGenerating] = useState(false);
@@ -212,7 +213,11 @@ export default function CollaborationModal({
       }
       setSuccessMsg(
         `Berhasil bergabung ke proyek sebagai ${
-          data.role === "editor" ? "Editor" : "Viewer"
+          data.role === "supervisor"
+            ? "Supervisor (Review PDF & Feedback)"
+            : data.role === "editor"
+            ? "Editor"
+            : "Viewer"
         }!`
       );
       setJoinTokenInput("");
@@ -341,11 +346,14 @@ export default function CollaborationModal({
                     <select
                       value={inviteRole}
                       onChange={(e) =>
-                        setInviteRole(e.target.value as "editor" | "viewer")
+                        setInviteRole(e.target.value as InviteRole)
                       }
                       className="w-full rounded-lg border border-subtle bg-surface px-2.5 py-1.5 text-xs text-main focus:border-accent focus:outline-none"
                     >
                       <option value="editor">Editor (Bisa Edit &amp; Compile)</option>
+                      <option value="supervisor">
+                        Supervisor (Review PDF, Coret/Tandai &amp; Komentar)
+                      </option>
                       <option value="viewer">Viewer (Hanya Baca)</option>
                     </select>
                   </label>
@@ -379,6 +387,12 @@ export default function CollaborationModal({
                     />
                   </label>
                 </div>
+
+                {inviteRole === "supervisor" && (
+                  <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed">
+                    <strong>Mode Supervisor (PDF Only):</strong> Pembimbing/supervisor yang masuk dengan token <code className="font-mono font-bold">CTS-...</code> hanya akan melihat <strong>hasil PDF terkompilasi</strong> (bukan kode LaTeX sumber) dan dapat langsung <strong>menandai (highlight)</strong> atau <strong>mencoret (strikethrough)</strong> kalimat disertai catatan revisi.
+                  </p>
+                )}
 
                 <button
                   type="submit"
@@ -429,8 +443,16 @@ export default function CollaborationModal({
                               <code className="rounded bg-panel px-2 py-0.5 font-mono text-xs font-bold text-accent tracking-wider">
                                 {tok.token}
                               </code>
-                              <span className="rounded-full bg-accent/15 px-2 py-0.5 text-[10px] font-semibold text-accent uppercase">
-                                {tok.role}
+                              <span
+                                className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                                  tok.role === "supervisor"
+                                    ? "bg-amber-500/15 text-amber-600 dark:text-amber-400"
+                                    : "bg-accent/15 text-accent"
+                                }`}
+                              >
+                                {tok.role === "supervisor"
+                                  ? "Supervisor (PDF)"
+                                  : tok.role}
                               </span>
                               {tok.revoked && (
                                 <span className="rounded-full bg-rose-500/15 px-2 py-0.5 text-[10px] font-semibold text-rose-600">
@@ -539,6 +561,7 @@ export default function CollaborationModal({
                             className="rounded border border-subtle bg-panel px-2 py-1 text-[11px] text-main focus:border-accent focus:outline-none"
                           >
                             <option value="editor">Editor</option>
+                            <option value="supervisor">Supervisor (PDF)</option>
                             <option value="viewer">Viewer</option>
                             <option value="owner">Owner</option>
                           </select>
@@ -564,9 +587,12 @@ export default function CollaborationModal({
                 Masukkan <strong>kode token undangan</strong> (contoh:{" "}
                 <code className="font-mono text-accent font-semibold">
                   CT-8F4K-92XA
-                </code>
-                ) yang dibagikan oleh pemilik proyek untuk bergabung sebagai
-                kolaborator.
+                </code>{" "}
+                untuk Editor/Viewer atau{" "}
+                <code className="font-mono text-amber-600 dark:text-amber-400 font-semibold">
+                  CTS-8F4K-92XA
+                </code>{" "}
+                untuk Supervisor Review PDF).
               </div>
 
               <div className="space-y-3">

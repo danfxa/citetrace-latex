@@ -1929,9 +1929,11 @@ export default function ProjectsDashboard({
               }`}
             >
               Masukkan kode token undangan (contoh:{" "}
-              <code className="font-mono text-[#27b863]">CT-XXXX-XXXX</code>)
-              dari pemilik proyek. Proyek tersebut akan langsung muncul di tab{" "}
-              <strong>Shared with you</strong>.
+              <code className="font-mono text-[#27b863]">CT-XXXX-XXXX</code>{" "}
+              untuk Editor/Viewer atau{" "}
+              <code className="font-mono text-amber-500">CTS-XXXX-XXXX</code>{" "}
+              untuk Supervisor Review PDF). Proyek tersebut akan langsung muncul
+              di tab <strong>Shared with you</strong>.
             </p>
             {joinError && (
               <div className="mb-3 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-400">
@@ -1945,7 +1947,7 @@ export default function ProjectsDashboard({
                 required
                 value={joinToken}
                 onChange={(e) => setJoinToken(e.target.value.toUpperCase())}
-                placeholder="CT-XXXX-XXXX"
+                placeholder="CT-XXXX-XXXX atau CTS-XXXX-XXXX"
                 className={`w-full rounded-xl border px-3.5 py-2.5 font-mono text-sm tracking-wider uppercase outline-none ${
                   isDark
                     ? "bg-[#12171d] border-[#2e3846] text-white focus:border-[#27b863]"

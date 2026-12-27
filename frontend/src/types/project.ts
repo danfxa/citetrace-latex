@@ -136,7 +136,9 @@ export interface PersistedWorkspaceState {
   splitRatio: number;
 }
 
-export type CollaboratorRole = "owner" | "editor" | "viewer";
+export type CollaboratorRole = "owner" | "editor" | "viewer" | "supervisor";
+
+export type InviteRole = "editor" | "viewer" | "supervisor";
 
 export interface ProjectMember {
   id: string;
@@ -153,12 +155,45 @@ export interface ProjectInviteToken {
   projectId: string;
   projectName?: string;
   token: string;
-  role: "editor" | "viewer";
+  role: InviteRole;
   createdByName: string;
   maxUses: number;
   usedCount: number;
   expiresAt: string;
   revoked: boolean;
+  createdAt: string;
+}
+
+export type AnnotationKind = "highlight" | "strikethrough";
+
+export interface NormalizedRect {
+  nx0: number;
+  ny0: number;
+  nx1: number;
+  ny1: number;
+}
+
+export interface SupervisorAnnotationReply {
+  id: string;
+  authorName: string;
+  authorRole: CollaboratorRole;
+  text: string;
+  createdAt: string;
+}
+
+export interface SupervisorAnnotation {
+  id: string;
+  projectId: string;
+  pageNumber: number;
+  kind: AnnotationKind;
+  selectedText: string;
+  comment: string;
+  authorId: string;
+  authorName: string;
+  authorRole: CollaboratorRole;
+  lineBoxes: NormalizedRect[];
+  resolved: boolean;
+  replies: SupervisorAnnotationReply[];
   createdAt: string;
 }
 

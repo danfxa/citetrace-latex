@@ -70,8 +70,12 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const role: "editor" | "viewer" =
-      body.role === "viewer" ? "viewer" : "editor";
+    const role: "editor" | "viewer" | "supervisor" =
+      body.role === "supervisor"
+        ? "supervisor"
+        : body.role === "viewer"
+        ? "viewer"
+        : "editor";
     const createdByName = body.createdByName?.trim() || "Pemilik Proyek";
     const expiresInHours = Math.min(
       24 * 30,

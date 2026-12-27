@@ -7,6 +7,7 @@ import React, {
   useRef,
   useState,
 } from "react";
+import dynamic from "next/dynamic";
 import {
   CheckCircle2,
   ChevronDown,
@@ -19,7 +20,9 @@ import {
   LayoutGrid,
   Loader2,
   LogOut,
+  MessageSquare,
   Moon,
+  Presentation,
   RefreshCw,
   RotateCcw,
   Search,
@@ -54,12 +57,14 @@ import {
   classifyFolderFileKind,
   uploadProjectFolderChunked,
 } from "@/lib/projectFolderUploader";
+import { isBeamerLatex } from "@/lib/beamerDetector";
 import { createZipBlob, ZipEntryInput } from "@/lib/zipBuilder";
 import {
   AuthUser,
   ChangeLogAction,
   CitationOccurrence,
   CitationVerifyResponse,
+  CollaboratorRole,
   DetectedCitation,
   EditorJumpLocation,
   FileKind,
@@ -68,8 +73,27 @@ import {
   ProjectFile,
   ProjectSummary,
   RightPaneMode,
+  SupervisorAnnotation,
   ThemeMode,
 } from "@/types/project";
+
+const PresentationMode = dynamic(
+  () => import("@/components/Viewer/PresentationMode"),
+  { ssr: false }
+);
+
+const SupervisorPdfReview = dynamic(
+  () => import("@/components/Viewer/SupervisorPdfReview"),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="flex h-screen w-screen items-center justify-center bg-app text-xs text-secondary gap-2">
+        <Loader2 className="w-4 h-4 animate-spin text-accent" />
+        <span>Menyiapkan tampilan review PDF...</span>
+      </div>
+    ),
+  }
+);
 
 const NLP_BACKEND_URL =
   process.env.NEXT_PUBLIC_NLP_API_URL ?? "http://localhost:8000";
@@ -212,6 +236,13 @@ export default function WorkspaceLayout({
   const [isProjectModalOpen, setIsProjectModalOpen] = useState(false);
   const [isCollabModalOpen, setIsCollabModalOpen] = useState(false);
   const [isChangeLogModalOpen, setIsChangeLogModalOpen] = useState(false);
+  const [currentUserRole, setCurrentUserRole] =
+    useState<CollaboratorRole>("owner");
+  const [annotations, setAnnotations] = useState<SupervisorAnnotation[]>([]);
+  const [isLoadingAnnotations, setIsLoadingAnnotations] = useState(false);
+  const [isPresentationModeOpen, setIsPresentationModeOpen] = useState(false);
+  const [isFeedbackReviewOpen, setIsFeedbackReviewOpen] = useState(false);
+  const autoCompiledSupervisorProjRef = useRef<string | null>(null);
   const [currentUserName, setCurrentUserName] = useState<string>(
     authUser?.name || "Penulis Utama"
   );
@@ -520,10 +551,12 @@ export default function WorkspaceLayout({
             initialized: boolean;
             projectId: string;
             projectName: string;
+            currentUserRole?: CollaboratorRole;
             projects: ProjectSummary[];
             state: PersistedWorkspaceState | null;
           };
           if (!cancelled) {
+            setCurrentUserRole(data.currentUserRole ?? "owner");
             applyLoadedWorkspace(
               data.projectId || targetProjectId || "default",
               data.projectName || "Proyek Utama",
@@ -549,7 +582,14 @@ export default function WorkspaceLayout({
   }, [theme]);
 
   useEffect(() => {
-    if (!isHydrated || isSwitchingProjectRef.current) return;
+    if (
+      !isHydrated ||
+      isSwitchingProjectRef.current ||
+      currentUserRole === "supervisor" ||
+      currentUserRole === "viewer"
+    ) {
+      return;
+    }
 
     const timer = setTimeout(async () => {
       if (isSwitchingProjectRef.current) return;
@@ -755,9 +795,11 @@ export default function WorkspaceLayout({
           initialized: boolean;
           projectId: string;
           projectName: string;
+          currentUserRole?: CollaboratorRole;
           projects: ProjectSummary[];
           state: PersistedWorkspaceState | null;
         };
+        setCurrentUserRole(data.currentUserRole ?? "owner");
         applyLoadedWorkspace(
           data.projectId,
           data.projectName,
@@ -3087,6 +3129,8 @@ export default function WorkspaceLayout({
         }
         verification={verification}
         verificationError={verificationError}
+        isPresentationFile={isCurrentPresentation}
+        onOpenPresentationMode={() => setIsPresentationModeOpen(true)}
         onInsertParaphrase={(latexText, citedKey) => {
           // Ensure a .tex file is active before inserting into Monaco
           let targetTex =
@@ -3116,6 +3160,120 @@ export default function WorkspaceLayout({
     );
   };
 
+  const fetchAnnotations = useCallback(async () => {
+    if (!activeProjectId) return;
+    setIsLoadingAnnotations(true);
+    try {
+      const res = await fetch(
+        `/api/projects/annotations?projectId=${encodeURIComponent(
+          activeProjectId
+        )}`,
+        { cache: "no-store", headers: getWorkspaceHeaders(false) }
+      );
+      if (res.ok) {
+        const data = (await res.json()) as {
+          annotations?: SupervisorAnnotation[];
+        };
+        setAnnotations(data.annotations ?? []);
+      }
+    } catch {
+      // Ignore transient errors
+    } finally {
+      setIsLoadingAnnotations(false);
+    }
+  }, [activeProjectId, getWorkspaceHeaders]);
+
+  useEffect(() => {
+    if (!isHydrated || !activeProjectId) return;
+    fetchAnnotations();
+  }, [isHydrated, activeProjectId, fetchAnnotations]);
+
+  // Automatically compile the main document when a Supervisor opens the project (PDF-only view)
+  useEffect(() => {
+    if (
+      !isHydrated ||
+      currentUserRole !== "supervisor" ||
+      compiledPdfUrl ||
+      isCompiling
+    ) {
+      return;
+    }
+    if (autoCompiledSupervisorProjRef.current === activeProjectId) return;
+    const target = mainDocumentFile ?? compileTargetFile;
+    if (target) {
+      autoCompiledSupervisorProjRef.current = activeProjectId;
+      handleCompile(target);
+    }
+  }, [
+    isHydrated,
+    currentUserRole,
+    activeProjectId,
+    compiledPdfUrl,
+    isCompiling,
+    mainDocumentFile,
+    compileTargetFile,
+  ]);
+
+  const isCurrentPresentation = useMemo(
+    () =>
+      isBeamerLatex(compileTargetFile?.content) ||
+      isBeamerLatex(mainDocumentFile?.content),
+    [compileTargetFile?.content, mainDocumentFile?.content]
+  );
+
+  const unresolvedAnnotationsCount = useMemo(
+    () => annotations.filter((a) => !a.resolved).length,
+    [annotations]
+  );
+
+  const handleJumpToTextInEditor = useCallback(
+    (quotedText: string) => {
+      const words = quotedText
+        .replace(/[^a-zA-Z0-9\u00C0-\u024F\s]/g, " ")
+        .split(/\s+/)
+        .filter((w) => w.length >= 3);
+      if (words.length === 0) {
+        setIsFeedbackReviewOpen(false);
+        return;
+      }
+
+      const probePhrases = [
+        words.slice(0, 5).join(" ").toLowerCase(),
+        words.slice(0, 3).join(" ").toLowerCase(),
+        words[0].toLowerCase(),
+      ].filter(Boolean);
+
+      const texFiles = latexFiles.filter(
+        (f) => f.kind === "tex" && typeof f.content === "string"
+      );
+
+      for (const phrase of probePhrases) {
+        for (const f of texFiles) {
+          const lines = (f.content ?? "").split("\n");
+          for (let i = 0; i < lines.length; i++) {
+            const plainLine = lines[i]
+              .replace(/\\[a-zA-Z]+\*?(?:\[[^\]]*\])?\{([^}]*)\}/g, "$1")
+              .replace(/[^a-zA-Z0-9\u00C0-\u024F\s]/g, " ")
+              .replace(/\s+/g, " ")
+              .toLowerCase();
+            if (plainLine.includes(phrase)) {
+              activateLatexTab(f);
+              setTargetNavigation({
+                fileId: f.id,
+                lineNumber: i + 1,
+                timestamp: Date.now(),
+              });
+              setIsFeedbackReviewOpen(false);
+              return;
+            }
+          }
+        }
+      }
+      setIsFeedbackReviewOpen(false);
+    },
+    [latexFiles, activateLatexTab]
+  );
+
   const visiblePaneOrder = useMemo(
     () =>
       sidebarVisible ? paneOrder : paneOrder.filter((id) => id !== "sidebar"),
@@ -3128,6 +3286,46 @@ export default function WorkspaceLayout({
       100,
     [visiblePaneOrder, paneWidths]
   );
+
+  if (!isHydrated) {
+    return (
+      <div className="flex h-screen w-screen flex-col items-center justify-center bg-app text-main gap-3">
+        <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-accent/15 text-accent">
+          <Loader2 className="w-5 h-5 animate-spin" />
+        </div>
+        <p className="text-xs font-medium text-secondary">
+          Memuat ruang kerja proyek...
+        </p>
+      </div>
+    );
+  }
+
+  // SUPERVISOR MODE: Strictly render ONLY the compiled PDF & feedback review UI (zero LaTeX source code)
+  if (currentUserRole === "supervisor") {
+    return (
+      <SupervisorPdfReview
+        mode="supervisor-full"
+        projectId={activeProjectId}
+        projectName={activeProjectName}
+        pdfUrl={compiledPdfUrl}
+        isCompiling={isCompiling}
+        compileError={compileError}
+        onRecompile={() => {
+          const target = mainDocumentFile ?? compileTargetFile;
+          if (target) handleCompile(target);
+        }}
+        currentUserId={getOrCreateClientUserId()}
+        currentUserName={currentUserName}
+        currentUserRole="supervisor"
+        annotations={annotations}
+        isLoadingAnnotations={isLoadingAnnotations}
+        onAnnotationsChange={setAnnotations}
+        onRefreshAnnotations={fetchAnnotations}
+        onBackToDashboard={onBackToDashboard}
+        onLogout={onLogout}
+      />
+    );
+  }
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-app text-main">
@@ -3528,8 +3726,46 @@ export default function WorkspaceLayout({
           )}
         </div>
 
-        {/* RIGHT: History | Layout | Share (Green Pill) */}
+        {/* RIGHT: Presentation (Beamer) | Feedback Supervisor | History | Layout | Share */}
         <div className="flex items-center gap-1.5 text-xs shrink-0">
+          {isCurrentPresentation && (
+            <button
+              type="button"
+              onClick={() => setIsPresentationModeOpen(true)}
+              title="Buka Mode Presentasi Full View & Interaktif (Beamer)"
+              className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 hover:bg-indigo-500 px-2.5 py-1.5 text-[12px] font-semibold text-white shadow-xs transition"
+            >
+              <Presentation className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">Presentasi</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              setIsFeedbackReviewOpen(true);
+              fetchAnnotations();
+              if (!compiledPdfUrl && !isCompiling) {
+                const target = compileTargetFile ?? mainDocumentFile;
+                if (target) handleCompile(target);
+              }
+            }}
+            title="Lihat coretan, highlight & catatan feedback dari Supervisor"
+            className={`relative inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[12.5px] font-medium transition ${
+              unresolvedAnnotationsCount > 0
+                ? "bg-amber-500/15 text-amber-500 hover:bg-amber-500/25"
+                : "text-secondary hover:bg-hover hover:text-main"
+            }`}
+          >
+            <MessageSquare className="w-4 h-4" />
+            <span className="hidden lg:inline">Feedback</span>
+            {unresolvedAnnotationsCount > 0 && (
+              <span className="flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-bold text-slate-950">
+                {unresolvedAnnotationsCount}
+              </span>
+            )}
+          </button>
+
           <button
             type="button"
             onClick={() => setIsChangeLogModalOpen(true)}
@@ -3872,6 +4108,49 @@ export default function WorkspaceLayout({
           }
         }}
       />
+      <PresentationMode
+        isOpen={isPresentationModeOpen}
+        onClose={() => setIsPresentationModeOpen(false)}
+        pdfUrl={compiledPdfUrl}
+        projectName={activeProjectName}
+        fileName={
+          compiledFromFileName ??
+          compileTargetFile?.name ??
+          mainDocumentFile?.name ??
+          "presentasi.tex"
+        }
+        texContent={compileTargetFile?.content ?? mainDocumentFile?.content}
+        isCompiling={isCompiling}
+        compileError={compileError}
+        onRecompile={() => {
+          const target = compileTargetFile ?? mainDocumentFile;
+          if (target) handleCompile(target);
+        }}
+      />
+
+      {isFeedbackReviewOpen && (
+        <SupervisorPdfReview
+          mode="owner-panel"
+          projectId={activeProjectId}
+          projectName={activeProjectName}
+          pdfUrl={compiledPdfUrl}
+          isCompiling={isCompiling}
+          compileError={compileError}
+          onRecompile={() => {
+            const target = compileTargetFile ?? mainDocumentFile;
+            if (target) handleCompile(target);
+          }}
+          currentUserId={getOrCreateClientUserId()}
+          currentUserName={currentUserName}
+          currentUserRole={currentUserRole}
+          annotations={annotations}
+          isLoadingAnnotations={isLoadingAnnotations}
+          onAnnotationsChange={setAnnotations}
+          onRefreshAnnotations={fetchAnnotations}
+          onClosePanel={() => setIsFeedbackReviewOpen(false)}
+          onJumpToTextInEditor={handleJumpToTextInEditor}
+        />
+      )}
     </div>
   );
 }

@@ -3,8 +3,12 @@ import { mkdir, readFile, rm, writeFile } from "fs/promises";
 import path from "path";
 import { getSessionUserFromRequest } from "@/lib/authStore";
 import {
+  ANNOTATIONS_FILE_NAME,
+  ANNOTATIONS_SYSTEM_FOLDER,
   ensureProjectOwnerMembership,
+  getAnnotationsRowId,
   getAuthorizedProjectIdsForUser,
+  getUserRoleForProject,
   isSupabaseEnabled,
   supabaseFetch,
 } from "@/lib/collaborationStore";
@@ -78,7 +82,7 @@ async function listSupabaseProjects(
       query: `id=in.(${encodeURIComponent(idList)})&select=id,name,owner_id,owner_name,updated_at,main_document_file_id&order=updated_at.desc&limit=150`,
     }) as Promise<Array<Record<string, unknown>>>,
     supabaseFetch("project_files", {
-      query: `project_id=in.(${encodeURIComponent(idList)})&select=project_id,kind&limit=2500`,
+      query: `project_id=in.(${encodeURIComponent(idList)})&select=project_id,kind,folder,name&limit=2500`,
     }) as Promise<Array<Record<string, unknown>>>,
     supabaseFetch("project_members", {
       query: `project_id=in.(${encodeURIComponent(idList)})&select=project_id,role,joined_via_token,user_id&limit=1000`,
@@ -90,6 +94,12 @@ async function listSupabaseProjects(
 
   const counts = new Map<string, { latex: number; pdf: number }>();
   for (const f of fileRows ?? []) {
+    if (
+      String(f.folder ?? "") === ANNOTATIONS_SYSTEM_FOLDER ||
+      String(f.name ?? "") === ANNOTATIONS_FILE_NAME
+    ) {
+      continue;
+    }
     const pid = String(f.project_id);
     const entry = counts.get(pid) ?? { latex: 0, pdf: 0 };
     if (String(f.kind) === "pdf") entry.pdf++;
@@ -168,10 +178,16 @@ async function loadSupabaseProjectState(
   const pdfFoldersSet = new Set<string>();
 
   for (const row of fileRows ?? []) {
-    const kind = (String(row.kind) as FileKind) || "tex";
     const folder = row.folder ? String(row.folder) : undefined;
-    const id = String(row.id);
     const name = String(row.name);
+    if (
+      folder === ANNOTATIONS_SYSTEM_FOLDER ||
+      name === ANNOTATIONS_FILE_NAME
+    ) {
+      continue;
+    }
+    const kind = (String(row.kind) as FileKind) || "tex";
+    const id = String(row.id);
     const sizeBytes = Number(row.size_bytes ?? 0);
 
     if (kind === "pdf") {
@@ -337,10 +353,11 @@ async function saveSupabaseProjectState(
     });
   }
 
-  // Delete any files that were removed from this project
+  // Delete any files that were removed from this project (never delete hidden system annotations)
+  const annotationsRowId = getAnnotationsRowId(projectId);
   const staleIds = (existingRows ?? [])
     .map((r) => r.id)
-    .filter((id) => !keepIds.has(id));
+    .filter((id) => !keepIds.has(id) && id !== annotationsRowId);
 
   if (staleIds.length > 0) {
     await Promise.all(
@@ -479,6 +496,10 @@ export async function GET(req: NextRequest) {
       const loaded = authorizedIds.has(targetId)
         ? await loadSupabaseProjectState(targetId)
         : null;
+      const currentUserRole = await getUserRoleForProject(
+        targetId,
+        clientUserId
+      );
 
       if (loaded && loaded.state.latexFiles.length > 0) {
         return NextResponse.json({
@@ -486,6 +507,7 @@ export async function GET(req: NextRequest) {
           storageMode: "supabase",
           projectId: targetId,
           projectName: loaded.projectName,
+          currentUserRole,
           projects,
           state: loaded.state,
         });
@@ -499,6 +521,7 @@ export async function GET(req: NextRequest) {
           loaded?.projectName ??
           projects.find((p) => p.id === targetId)?.name ??
           "Proyek Utama",
+        currentUserRole,
         projects,
         state: null,
       });
@@ -552,6 +575,8 @@ export async function GET(req: NextRequest) {
     });
   }
 
+  const localUserRole = await getUserRoleForProject(targetId, clientUserId);
+
   try {
     const raw = await readFile(stateFile, "utf-8");
     const state = JSON.parse(raw) as PersistedWorkspaceState;
@@ -569,6 +594,7 @@ export async function GET(req: NextRequest) {
       storageMode: "local",
       projectId: targetId,
       projectName: projectMeta?.name ?? state.projectName ?? "Proyek Utama",
+      currentUserRole: localUserRole,
       projects: index.projects,
       state: {
         ...state,
@@ -585,6 +611,7 @@ export async function GET(req: NextRequest) {
       storageMode: "local",
       projectId: targetId,
       projectName: projectMeta?.name ?? "Proyek Baru",
+      currentUserRole: localUserRole,
       projects: index.projects,
       state: null,
     });
@@ -731,6 +758,16 @@ export async function POST(req: NextRequest) {
           ? body.projectId
           : defaultPersonalId;
       const targetId = sanitizeProjectId(rawProjectId);
+      const role = await getUserRoleForProject(targetId, clientUserId);
+      if (role === "supervisor" || role === "viewer") {
+        return NextResponse.json(
+          {
+            error:
+              "Akun Supervisor/Viewer hanya dapat meninjau PDF dan memberikan feedback, tidak mengubah kode LaTeX.",
+          },
+          { status: 403 }
+        );
+      }
       const projectName = body.projectName?.trim() || "Proyek Utama";
       const resolvedOwnerName =
         sessionUser?.name || body.ownerName?.trim() || "Pemilik Proyek";

@@ -50,7 +50,11 @@ export async function POST(req: NextRequest) {
       actorName: displayName,
       action: "join_collaborator",
       summary: `${displayName} bergabung sebagai ${
-        result.role === "editor" ? "Editor" : "Viewer"
+        result.role === "supervisor"
+          ? "Supervisor (Review PDF)"
+          : result.role === "editor"
+          ? "Editor"
+          : "Viewer"
       } menggunakan kode token ${body.token.trim().toUpperCase()}`,
     }).catch(() => {});
 

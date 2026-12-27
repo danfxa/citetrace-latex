@@ -2,11 +2,15 @@ import crypto from "crypto";
 import { mkdir, readFile, writeFile } from "fs/promises";
 import path from "path";
 import {
+  AnnotationKind,
   ChangeLogAction,
   CollaboratorRole,
+  InviteRole,
+  NormalizedRect,
   ProjectChangeLog,
   ProjectInviteToken,
   ProjectMember,
+  SupervisorAnnotation,
 } from "@/types/project";
 
 const COLLAB_DIR = path.join(process.cwd(), ".workspace_data", "collab");
@@ -86,9 +90,10 @@ async function writeLocalJson<T>(filePath: string, data: T): Promise<void> {
 }
 
 /**
- * Generates an easy-to-share invite token code like `CT-8F4K-92XA`.
+ * Generates an easy-to-share invite token code like `CT-8F4K-92XA`
+ * (or `CTS-8F4K-92XA` for dedicated Supervisor PDF-review invites).
  */
-export function generateInviteTokenCode(): string {
+export function generateInviteTokenCode(role: InviteRole = "editor"): string {
   const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // excludes ambiguous 0/O/1/I
   const bytes = crypto.randomBytes(8);
   let part1 = "";
@@ -97,7 +102,32 @@ export function generateInviteTokenCode(): string {
     part1 += alphabet[bytes[i] % alphabet.length];
     part2 += alphabet[bytes[i + 4] % alphabet.length];
   }
-  return `CT-${part1}-${part2}`;
+  const prefix = role === "supervisor" ? "CTS" : "CT";
+  return `${prefix}-${part1}-${part2}`;
+}
+
+function decodeMemberRole(
+  dbRole: unknown,
+  joinedViaToken?: unknown
+): CollaboratorRole {
+  const tok = String(joinedViaToken ?? "");
+  if (tok.includes("|role:supervisor") || tok.startsWith("CTS-")) {
+    return "supervisor";
+  }
+  const r = String(dbRole ?? "editor");
+  if (r === "owner" || r === "editor" || r === "viewer" || r === "supervisor") {
+    return r;
+  }
+  return "editor";
+}
+
+function decodeTokenRole(dbRole: unknown, token: unknown): InviteRole {
+  if (String(token ?? "").toUpperCase().startsWith("CTS-")) {
+    return "supervisor";
+  }
+  const r = String(dbRole ?? "editor");
+  if (r === "viewer" || r === "supervisor") return r;
+  return "editor";
 }
 
 /**
@@ -168,7 +198,7 @@ export function computeCompactDiff(
 function cleanTokenForDisplay(raw?: string | null): string | undefined {
   if (!raw) return undefined;
   if (raw.startsWith("owner:")) return undefined;
-  const idx = raw.indexOf("|uid:");
+  const idx = raw.indexOf("|");
   return idx >= 0 ? raw.slice(0, idx) : raw;
 }
 
@@ -242,6 +272,64 @@ export async function getAuthorizedProjectIdsForUser(
   return ids;
 }
 
+export async function getUserRoleForProject(
+  projectId: string,
+  clientUserId: string | null
+): Promise<CollaboratorRole> {
+  if (!clientUserId) return "owner";
+  const safeUid = clientUserId.replace(/[^a-zA-Z0-9_-]/g, "").trim();
+  if (!safeUid) return "owner";
+
+  if (projectId.startsWith(`proj_${safeUid}_`)) return "owner";
+
+  if (isSupabaseEnabled()) {
+    try {
+      const [projRows, memberRows] = await Promise.all([
+        supabaseFetch("projects", {
+          query: `id=eq.${encodeURIComponent(projectId)}&select=owner_id&limit=1`,
+        }) as Promise<Array<Record<string, unknown>>>,
+        supabaseFetch("project_members", {
+          query: `project_id=eq.${encodeURIComponent(projectId)}&select=user_id,role,joined_via_token&limit=200`,
+        }) as Promise<Array<Record<string, unknown>>>,
+      ]);
+
+      if (projRows?.[0] && String(projRows[0].owner_id ?? "") === safeUid) {
+        return "owner";
+      }
+
+      const marker = `uid:${safeUid}`;
+      const matched = (memberRows ?? []).filter((m) => {
+        const tok = String(m.joined_via_token ?? "");
+        const uid = String(m.user_id ?? "");
+        return uid === safeUid || tok.includes(marker);
+      });
+
+      if (matched.length > 0) {
+        // Prefer highest privilege if user has multiple rows (owner > editor > supervisor > viewer)
+        const roles = matched.map((m) =>
+          decodeMemberRole(m.role, m.joined_via_token)
+        );
+        if (roles.includes("owner")) return "owner";
+        if (roles.includes("editor")) return "editor";
+        if (roles.includes("supervisor")) return "supervisor";
+        return "viewer";
+      }
+    } catch {
+      // Fallback
+    }
+    return "owner";
+  }
+
+  // Local mode: check local members.json
+  const all = await readLocalJson<ProjectMember[]>(MEMBERS_FILE, []);
+  const mine = all.find(
+    (m) =>
+      m.projectId === projectId &&
+      (m.id.includes(safeUid) || m.joinedViaToken?.includes(safeUid))
+  );
+  return mine?.role ?? "owner";
+}
+
 export async function listProjectMembers(projectId: string): Promise<ProjectMember[]> {
   if (isSupabaseEnabled()) {
     const rows = (await supabaseFetch("project_members", {
@@ -252,7 +340,7 @@ export async function listProjectMembers(projectId: string): Promise<ProjectMemb
       projectId: String(r.project_id),
       displayName: String(r.display_name),
       email: r.email ? String(r.email) : undefined,
-      role: (r.role as CollaboratorRole) ?? "editor",
+      role: decodeMemberRole(r.role, r.joined_via_token),
       joinedViaToken: cleanTokenForDisplay(
         r.joined_via_token ? String(r.joined_via_token) : undefined
       ),
@@ -273,7 +361,7 @@ export async function listProjectTokens(projectId: string): Promise<ProjectInvit
       id: String(r.id),
       projectId: String(r.project_id),
       token: String(r.token),
-      role: (r.role as "editor" | "viewer") ?? "editor",
+      role: decodeTokenRole(r.role, r.token),
       createdByName: String(r.created_by_name),
       maxUses: Number(r.max_uses ?? 10),
       usedCount: Number(r.used_count ?? 0),
@@ -292,12 +380,12 @@ export async function listProjectTokens(projectId: string): Promise<ProjectInvit
 export async function createInviteToken(params: {
   projectId: string;
   projectName?: string;
-  role: "editor" | "viewer";
+  role: InviteRole;
   createdByName: string;
   expiresInHours: number;
   maxUses: number;
 }): Promise<ProjectInviteToken> {
-  const token = generateInviteTokenCode();
+  const token = generateInviteTokenCode(params.role);
   const now = new Date();
   const expiresAt = new Date(
     now.getTime() + Math.max(1, params.expiresInHours) * 3600 * 1000
@@ -305,13 +393,15 @@ export async function createInviteToken(params: {
 
   if (isSupabaseEnabled()) {
     await ensureSupabaseProject(params.projectId, params.projectName);
+    // DB schema CHECK allows ('editor','viewer'); supervisor tokens use CTS- prefix + DB role 'viewer'
+    const dbRole = params.role === "supervisor" ? "viewer" : params.role;
     const rows = (await supabaseFetch("project_invite_tokens", {
       method: "POST",
       prefer: "return=representation",
       body: {
         project_id: params.projectId,
         token,
-        role: params.role,
+        role: dbRole,
         created_by_name: params.createdByName,
         max_uses: params.maxUses,
         used_count: 0,
@@ -325,7 +415,7 @@ export async function createInviteToken(params: {
       projectId: String(r.project_id),
       projectName: params.projectName,
       token: String(r.token),
-      role: r.role as "editor" | "viewer",
+      role: decodeTokenRole(r.role, r.token),
       createdByName: String(r.created_by_name),
       maxUses: Number(r.max_uses),
       usedCount: Number(r.used_count),
@@ -393,10 +483,23 @@ export async function updateMemberRole(
   role: CollaboratorRole
 ): Promise<void> {
   if (isSupabaseEnabled()) {
+    const existing = (await supabaseFetch("project_members", {
+      query: `id=eq.${encodeURIComponent(memberId)}&select=joined_via_token&limit=1`,
+    })) as Array<Record<string, unknown>>;
+    const currentTok = String(existing?.[0]?.joined_via_token ?? "").replace(
+      /\|role:supervisor/g,
+      ""
+    );
+    const dbRole = role === "supervisor" ? "viewer" : role;
+    const nextTok =
+      role === "supervisor"
+        ? `${currentTok || "manual"}|role:supervisor`
+        : currentTok || null;
+
     await supabaseFetch("project_members", {
       method: "PATCH",
       query: `id=eq.${encodeURIComponent(memberId)}`,
-      body: { role },
+      body: { role: dbRole, joined_via_token: nextTok },
     });
     return;
   }
@@ -417,7 +520,7 @@ export async function redeemInviteToken(params: {
   member: ProjectMember;
   projectId: string;
   projectName?: string;
-  role: "editor" | "viewer";
+  role: InviteRole;
 }> {
   const normalizedToken = params.token.trim().toUpperCase();
   const displayName = params.displayName.trim() || "Kolaborator";
@@ -425,9 +528,6 @@ export async function redeemInviteToken(params: {
   const safeUid = params.clientUserId
     ?.replace(/[^a-zA-Z0-9_-]/g, "")
     .trim();
-  const storedTokenMarker = safeUid
-    ? `${normalizedToken}|uid:${safeUid}`
-    : normalizedToken;
 
   if (isSupabaseEnabled()) {
     const rows = (await supabaseFetch("project_invite_tokens", {
@@ -449,7 +549,12 @@ export async function redeemInviteToken(params: {
     }
 
     const projectId = String(tok.project_id);
-    const role = (tok.role as "editor" | "viewer") ?? "editor";
+    const role = decodeTokenRole(tok.role, tok.token);
+    const dbRole = role === "supervisor" ? "viewer" : role;
+    const roleTag = role === "supervisor" ? "|role:supervisor" : "";
+    const storedTokenMarker = safeUid
+      ? `${normalizedToken}${roleTag}|uid:${safeUid}`
+      : `${normalizedToken}${roleTag}`;
 
     const inserted = (await supabaseFetch("project_members", {
       method: "POST",
@@ -458,7 +563,7 @@ export async function redeemInviteToken(params: {
         project_id: projectId,
         display_name: displayName,
         email: email ?? null,
-        role,
+        role: dbRole,
         joined_via_token: storedTokenMarker,
       },
     })) as Array<Record<string, unknown>>;
@@ -515,16 +620,22 @@ export async function redeemInviteToken(params: {
   let member: ProjectMember;
   if (existing) {
     existing.role = tok.role;
-    existing.joinedViaToken = normalizedToken;
+    existing.joinedViaToken = safeUid
+      ? `${normalizedToken}|uid:${safeUid}`
+      : normalizedToken;
     member = existing;
   } else {
     member = {
-      id: `mem-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`,
+      id: safeUid
+        ? `mem-${safeUid}-${Date.now()}-${crypto.randomBytes(2).toString("hex")}`
+        : `mem-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`,
       projectId: tok.projectId,
       displayName,
       email,
       role: tok.role,
-      joinedViaToken: normalizedToken,
+      joinedViaToken: safeUid
+        ? `${normalizedToken}|uid:${safeUid}`
+        : normalizedToken,
       joinedAt: new Date().toISOString(),
     };
     allMembers.push(member);
@@ -684,4 +795,164 @@ export async function appendChangeLog(entry: {
 
   await writeLocalJson(LOGS_FILE, trimmed);
   return record;
+}
+
+// ============================================================================
+// Supervisor PDF Annotations (Zero-Migration Storage)
+// Stored in Supabase `project_files` as a hidden `__system__` JSON row so no
+// manual SQL migration is required, with local disk JSON fallback.
+// ============================================================================
+
+export const ANNOTATIONS_SYSTEM_FOLDER = "__system__";
+export const ANNOTATIONS_FILE_NAME = ".citetrace_annotations.json";
+
+export function getAnnotationsRowId(projectId: string): string {
+  return `${projectId}__supervisor_annotations`;
+}
+
+function getLocalAnnotationsFile(projectId: string): string {
+  const safeId = projectId.replace(/[^a-zA-Z0-9_-]/g, "") || "default";
+  return path.join(COLLAB_DIR, `annotations_${safeId}.json`);
+}
+
+async function saveProjectAnnotationsList(
+  projectId: string,
+  list: SupervisorAnnotation[]
+): Promise<void> {
+  if (isSupabaseEnabled()) {
+    await ensureSupabaseProject(projectId);
+    const serialized = JSON.stringify(list);
+    await supabaseFetch("project_files", {
+      method: "POST",
+      prefer: "resolution=merge-duplicates",
+      body: {
+        id: getAnnotationsRowId(projectId),
+        project_id: projectId,
+        name: ANNOTATIONS_FILE_NAME,
+        kind: "sty",
+        folder: ANNOTATIONS_SYSTEM_FOLDER,
+        content: serialized,
+        storage_key: null,
+        citation_key: null,
+        size_bytes: Buffer.byteLength(serialized, "utf-8"),
+        updated_at: new Date().toISOString(),
+      },
+    });
+    return;
+  }
+
+  await writeLocalJson(getLocalAnnotationsFile(projectId), list);
+}
+
+export async function listProjectAnnotations(
+  projectId: string
+): Promise<SupervisorAnnotation[]> {
+  if (isSupabaseEnabled()) {
+    try {
+      const rows = (await supabaseFetch("project_files", {
+        query: `id=eq.${encodeURIComponent(getAnnotationsRowId(projectId))}&select=content&limit=1`,
+      })) as Array<Record<string, unknown>>;
+      const raw = rows?.[0]?.content;
+      if (typeof raw === "string" && raw.trim()) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed as SupervisorAnnotation[];
+      }
+    } catch {
+      return [];
+    }
+    return [];
+  }
+
+  return readLocalJson<SupervisorAnnotation[]>(
+    getLocalAnnotationsFile(projectId),
+    []
+  );
+}
+
+export async function createProjectAnnotation(params: {
+  projectId: string;
+  pageNumber: number;
+  kind: AnnotationKind;
+  selectedText: string;
+  comment: string;
+  authorId: string;
+  authorName: string;
+  authorRole: CollaboratorRole;
+  lineBoxes: NormalizedRect[];
+}): Promise<SupervisorAnnotation> {
+  const list = await listProjectAnnotations(params.projectId);
+  const created: SupervisorAnnotation = {
+    id: `ann-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`,
+    projectId: params.projectId,
+    pageNumber: Math.max(1, Math.round(params.pageNumber)),
+    kind: params.kind === "strikethrough" ? "strikethrough" : "highlight",
+    selectedText: params.selectedText.trim().slice(0, 1200),
+    comment: params.comment.trim().slice(0, 4000),
+    authorId: params.authorId,
+    authorName: params.authorName.trim() || "Supervisor",
+    authorRole: params.authorRole,
+    lineBoxes: Array.isArray(params.lineBoxes) ? params.lineBoxes.slice(0, 40) : [],
+    resolved: false,
+    replies: [],
+    createdAt: new Date().toISOString(),
+  };
+
+  list.push(created);
+  await saveProjectAnnotationsList(params.projectId, list);
+  return created;
+}
+
+export async function updateProjectAnnotation(params: {
+  projectId: string;
+  annotationId: string;
+  resolved?: boolean;
+  comment?: string;
+  reply?: {
+    authorName: string;
+    authorRole: CollaboratorRole;
+    text: string;
+  };
+}): Promise<SupervisorAnnotation | null> {
+  const list = await listProjectAnnotations(params.projectId);
+  let updatedItem: SupervisorAnnotation | null = null;
+
+  const next = list.map((item) => {
+    if (item.id !== params.annotationId) return item;
+    const copy: SupervisorAnnotation = {
+      ...item,
+      replies: [...(item.replies ?? [])],
+    };
+    if (typeof params.resolved === "boolean") {
+      copy.resolved = params.resolved;
+    }
+    if (typeof params.comment === "string" && params.comment.trim()) {
+      copy.comment = params.comment.trim().slice(0, 4000);
+    }
+    if (params.reply && params.reply.text.trim()) {
+      copy.replies.push({
+        id: `rep-${Date.now()}-${crypto.randomBytes(2).toString("hex")}`,
+        authorName: params.reply.authorName.trim() || "Pengguna",
+        authorRole: params.reply.authorRole,
+        text: params.reply.text.trim().slice(0, 2000),
+        createdAt: new Date().toISOString(),
+      });
+    }
+    updatedItem = copy;
+    return copy;
+  });
+
+  if (!updatedItem) return null;
+  await saveProjectAnnotationsList(params.projectId, next);
+  return updatedItem;
+}
+
+export async function deleteProjectAnnotation(
+  projectId: string,
+  annotationId: string
+): Promise<boolean> {
+  const list = await listProjectAnnotations(projectId);
+  const next = list.filter((item) => item.id !== annotationId);
+  if (next.length === list.length) return false;
+  await saveProjectAnnotationsList(projectId, next);
+  return true;
 }
