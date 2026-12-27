@@ -1,22 +1,33 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Editor, { OnMount } from "@monaco-editor/react";
 import type * as Monaco from "monaco-editor";
 import {
-  ArrowLeft,
-  ArrowRight,
+  Bold,
   BookOpen,
   Check,
+  ChevronDown,
   Copy,
   FileCode2,
   FilePlus2,
   FileText,
   GripVertical,
   Image as ImageIcon,
+  Italic,
+  List,
   Loader2,
+  MoreHorizontal,
+  Omega,
+  Plus,
+  Quote,
+  Redo2,
+  Search,
   Sparkles,
   Star,
+  Table2,
+  Type,
+  Undo2,
   X,
 } from "lucide-react";
 import {
@@ -28,13 +39,37 @@ import {
 import { BibEntrySummary, extractCitationAtOffset } from "@/lib/citationParser";
 import { registerLatexLanguage } from "@/lib/latexLanguage";
 
+export type EditorCommandType =
+  | "undo"
+  | "redo"
+  | "find"
+  | "bold"
+  | "italic"
+  | "math"
+  | "section"
+  | "subsection"
+  | "subsubsection"
+  | "itemize"
+  | "cite"
+  | "figure"
+  | "table"
+  | "equation";
+
+export interface EditorCommandRequest {
+  type: EditorCommandType;
+  timestamp: number;
+}
+
 interface LatexEditorProps {
   file: ProjectFile | null;
   openTabs: ProjectFile[];
   bibEntries: BibEntrySummary[];
   theme: ThemeMode;
+  editorPaperMode?: "light" | "dark";
   targetNavigation?: EditorJumpLocation | null;
   onClearTargetNavigation?: () => void;
+  editorCommand?: EditorCommandRequest | null;
+  onCursorLineChange?: (lineNumber: number) => void;
   mainDocumentFileId?: string | null;
   isVerifying: boolean;
   canMoveLeft: boolean;
@@ -48,19 +83,79 @@ interface LatexEditorProps {
   onVerifyCitation: (citation: DetectedCitation, chosenKey?: string) => void;
 }
 
+function renderInlineLatexVisual(
+  line: string,
+  onClickCite: (key: string) => void
+): React.ReactNode {
+  const parts = line.split(
+    /(\\textbf\{[^}]*\}|\\textit\{[^}]*\}|\\emph\{[^}]*\}|\\cite[a-z]*\*?(?:\[[^\]]*\])?\{[^}]*\}|\$[^$]+\$)/g
+  );
+  return parts.map((part, idx) => {
+    if (!part) return null;
+    const boldM = /^\\textbf\{([^}]*)\}$/.exec(part);
+    if (boldM) {
+      return (
+        <strong key={idx} className="font-semibold text-slate-900">
+          {boldM[1]}
+        </strong>
+      );
+    }
+    const italicM = /^\\(?:textit|emph)\{([^}]*)\}$/.exec(part);
+    if (italicM) {
+      return (
+        <em key={idx} className="italic text-slate-800">
+          {italicM[1]}
+        </em>
+      );
+    }
+    const citeM = /^\\cite[a-z]*\*?(?:\[[^\]]*\])?\{([^}]*)\}$/.exec(part);
+    if (citeM) {
+      const keys = citeM[1]
+        .split(",")
+        .map((k) => k.trim())
+        .filter(Boolean);
+      return (
+        <span key={idx} className="inline-flex items-center gap-1 mx-0.5">
+          {keys.map((k) => (
+            <button
+              key={k}
+              type="button"
+              onClick={() => onClickCite(k)}
+              title={`Klik untuk melacak sitasi ${k} di PDF sumber`}
+              className="inline-flex items-center gap-0.5 rounded bg-amber-100 border border-amber-300 px-1.5 py-0.2 font-mono text-[11px] font-semibold text-amber-800 hover:bg-amber-200 transition"
+            >
+              [{k}]
+            </button>
+          ))}
+        </span>
+      );
+    }
+    if (part.startsWith("$") && part.endsWith("$")) {
+      return (
+        <code
+          key={idx}
+          className="rounded bg-teal-50 px-1 py-0.5 font-mono text-[12px] text-teal-800"
+        >
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+}
+
 export default function LatexEditor({
   file,
   openTabs,
   bibEntries,
   theme,
+  editorPaperMode = "light",
   targetNavigation,
   onClearTargetNavigation,
+  editorCommand,
+  onCursorLineChange,
   mainDocumentFileId,
   isVerifying,
-  canMoveLeft,
-  canMoveRight,
-  onMovePaneLeft,
-  onMovePaneRight,
   onSelectTab,
   onCloseTab,
   onCreateNewTex,
@@ -73,9 +168,8 @@ export default function LatexEditor({
   const bibEntriesRef = useRef<BibEntrySummary[]>(bibEntries);
   const activeFileRef = useRef<ProjectFile | null>(file);
 
-  // Guard against re-triggering the same navigation jump on subsequent keystrokes
   const handledNavRef = useRef<number | null>(null);
-  // Track whether an edit originated internally from Monaco typing
+  const handledCmdRef = useRef<number | null>(null);
   const isInternalEditRef = useRef<boolean>(false);
   const lastEmittedValueRef = useRef<Record<string, string>>({});
 
@@ -84,6 +178,9 @@ export default function LatexEditor({
     useState<DetectedCitation | null>(null);
   const [selectedKey, setSelectedKey] = useState<string>("");
   const [snippetCopied, setSnippetCopied] = useState(false);
+  const [viewMode, setViewMode] = useState<"code" | "visual">("code");
+  const [isHeadingMenuOpen, setIsHeadingMenuOpen] = useState(false);
+  const [isMoreInsertOpen, setIsMoreInsertOpen] = useState(false);
 
   const [floatingTop, setFloatingTop] = useState<number>(14);
   const [customPinnedPos, setCustomPinnedPos] = useState<{
@@ -92,7 +189,11 @@ export default function LatexEditor({
   } | null>(null);
 
   const monacoTheme =
-    theme === "warm-light" ? "citetrace-warm" : "citetrace-soft-dark";
+    editorPaperMode === "dark"
+      ? "citetrace-soft-dark"
+      : theme === "warm-light"
+      ? "citetrace-warm"
+      : "citetrace-overleaf-light";
 
   const updateFloatingPosition = (
     editor: Monaco.editor.IStandaloneCodeEditor
@@ -113,13 +214,121 @@ export default function LatexEditor({
     }
   };
 
-  // 1. One-shot citation navigation jump (only triggers when a new jump is requested)
+  // Run formatting / insertion command directly inside Monaco
+  const runEditorCommand = useCallback(
+    (type: EditorCommandType) => {
+      if (viewMode === "visual") {
+        setViewMode("code");
+      }
+      const editor = editorRef.current;
+      if (!editor) return;
+      editor.focus();
+
+      if (type === "undo") {
+        editor.trigger("toolbar", "undo", null);
+        return;
+      }
+      if (type === "redo") {
+        editor.trigger("toolbar", "redo", null);
+        return;
+      }
+      if (type === "find") {
+        editor.trigger("toolbar", "actions.find", null);
+        return;
+      }
+
+      const model = editor.getModel();
+      const selection = editor.getSelection();
+      if (!model || !selection) return;
+
+      const selectedText = model.getValueInRange(selection);
+
+      const wrapOrInsert = (prefix: string, suffix: string, placeholder: string) => {
+        const inner = selectedText || placeholder;
+        const text = `${prefix}${inner}${suffix}`;
+        editor.executeEdits("toolbar", [
+          {
+            range: selection,
+            text,
+            forceMoveMarkers: true,
+          },
+        ]);
+        editor.focus();
+      };
+
+      switch (type) {
+        case "bold":
+          wrapOrInsert("\\textbf{", "}", "teks tebal");
+          break;
+        case "italic":
+          wrapOrInsert("\\textit{", "}", "teks miring");
+          break;
+        case "math":
+          wrapOrInsert("$", "$", "x^2 + y^2 = z^2");
+          break;
+        case "section":
+          wrapOrInsert("\n\\section{", "}\n", "Judul Bagian");
+          break;
+        case "subsection":
+          wrapOrInsert("\n\\subsection{", "}\n", "Sub Bagian");
+          break;
+        case "subsubsection":
+          wrapOrInsert("\n\\subsubsection{", "}\n", "Sub-sub Bagian");
+          break;
+        case "itemize":
+          wrapOrInsert(
+            "\n\\begin{itemize}\n  \\item ",
+            "\n  \\item Butir kedua\n\\end{itemize}\n",
+            "Butir pertama"
+          );
+          break;
+        case "cite": {
+          const firstKey = bibEntriesRef.current[0]?.key || "key";
+          wrapOrInsert("\\cite{", "}", firstKey);
+          break;
+        }
+        case "figure":
+          wrapOrInsert(
+            "\n\\begin{figure}[htbp]\n  \\centering\n  \\includegraphics[width=0.8\\textwidth]{",
+            "}\n  \\caption{Judul gambar}\n  \\label{fig:gambar}\n\\end{figure}\n",
+            "gambar.png"
+          );
+          break;
+        case "table":
+          wrapOrInsert(
+            "\n\\begin{table}[htbp]\n  \\centering\n  \\caption{",
+            "}\n  \\begin{tabular}{lcc}\n    \\hline\n    Kolom 1 & Kolom 2 & Kolom 3 \\\\\n    \\hline\n    Data A & 1.0 & 2.0 \\\\\n    \\hline\n  \\end{tabular}\n  \\label{tab:tabel}\n\\end{table}\n",
+            "Judul Tabel"
+          );
+          break;
+        case "equation":
+          wrapOrInsert(
+            "\n\\begin{equation}\n  ",
+            "\n  \\label{eq:persamaan}\n\\end{equation}\n",
+            "E = mc^2"
+          );
+          break;
+      }
+    },
+    [viewMode]
+  );
+
+  // Execute external commands sent from top header menu bar or icon rail
+  useEffect(() => {
+    if (!editorCommand) return;
+    if (handledCmdRef.current === editorCommand.timestamp) return;
+    handledCmdRef.current = editorCommand.timestamp;
+    runEditorCommand(editorCommand.type);
+  }, [editorCommand, runEditorCommand]);
+
+  // 1. One-shot navigation jump (outline or citation tracker)
   useEffect(() => {
     if (!targetNavigation || !editorRef.current) return;
     if (handledNavRef.current === targetNavigation.timestamp) return;
 
     if (file?.id === targetNavigation.fileId) {
       handledNavRef.current = targetNavigation.timestamp;
+      if (viewMode === "visual") setViewMode("code");
       const editor = editorRef.current;
       const monacoInstance = monacoRef.current;
 
@@ -129,6 +338,7 @@ export default function LatexEditor({
         column: 1,
       });
       editor.focus();
+      onCursorLineChange?.(targetNavigation.lineNumber);
 
       if (monacoInstance) {
         const decorations = editor.deltaDecorations(
@@ -157,16 +367,15 @@ export default function LatexEditor({
 
       onClearTargetNavigation?.();
     }
-  }, [targetNavigation, file?.id, onClearTargetNavigation]);
+  }, [targetNavigation, file?.id, onClearTargetNavigation, onCursorLineChange, viewMode]);
 
-  // 2. Synchronize external content changes (e.g. project switch, disk reload) without disturbing typing
+  // 2. Sync external content changes without disturbing cursor
   useEffect(() => {
     if (!file || !editorRef.current) return;
     const editor = editorRef.current;
     const model = editor.getModel();
     if (!model) return;
 
-    // If change was caused by user typing inside Monaco, skip model update
     if (isInternalEditRef.current) {
       isInternalEditRef.current = false;
       return;
@@ -174,11 +383,8 @@ export default function LatexEditor({
 
     const incoming = file.content ?? "";
     const lastEmitted = lastEmittedValueRef.current[file.id];
-
-    // If file content matches what Monaco already emitted, skip
     if (incoming === lastEmitted) return;
 
-    // External change: update model value while preserving cursor
     const currentText = model.getValue();
     if (incoming !== currentText) {
       lastEmittedValueRef.current[file.id] = incoming;
@@ -196,12 +402,13 @@ export default function LatexEditor({
     }
   }, [file?.id, file?.content]);
 
-  // 3. Reset citation detection only on file switch or kind change (NOT on every keystroke)
+  // 3. Reset citation detection on file switch
   useEffect(() => {
     activeFileRef.current = file;
     setSnippetCopied(false);
     if (!file || file.kind !== "tex") {
       setDetectedCitation(null);
+      setViewMode("code");
     } else if (editorRef.current) {
       inspectCursorForCitation(editorRef.current, file);
     }
@@ -239,9 +446,10 @@ export default function LatexEditor({
         ? prev
         : { line: pos.lineNumber, col: pos.column }
     );
+    onCursorLineChange?.(pos.lineNumber);
 
     if (!currentFile || currentFile.kind !== "tex") {
-      setDetectedCitation((prev) => (prev === null ? null : null));
+      setDetectedCitation(null);
       return;
     }
 
@@ -359,15 +567,15 @@ export default function LatexEditor({
 
   const renderTabIcon = (kind: ProjectFile["kind"]) => {
     if (kind === "image") {
-      return <ImageIcon className="w-3.5 h-3.5 text-emerald-600 shrink-0" />;
+      return <ImageIcon className="w-3.5 h-3.5 text-emerald-500 shrink-0" />;
     }
     if (kind === "asset-pdf") {
-      return <FileText className="w-3.5 h-3.5 text-rose-500 shrink-0" />;
+      return <FileText className="w-3.5 h-3.5 text-rose-400 shrink-0" />;
     }
     if (kind === "bib") {
       return <BookOpen className="w-3.5 h-3.5 text-cite shrink-0" />;
     }
-    return <FileCode2 className="w-3.5 h-3.5 text-accent shrink-0" />;
+    return <FileCode2 className="w-3.5 h-3.5 text-[#27b863] shrink-0" />;
   };
 
   const isBinaryAsset =
@@ -383,32 +591,113 @@ export default function LatexEditor({
       )}}\n\\end{figure}`
     : "";
 
+  // Visual Preview Parser for Overleaf-style "Visual" mode
+  const visualBlocks = useMemo(() => {
+    if (viewMode !== "visual" || !file?.content) return [];
+    const raw = file.content;
+    const bodyMatch = /\\begin\{document\}([\s\S]*?)\\end\{document\}/.exec(
+      raw
+    );
+    const body = bodyMatch ? bodyMatch[1] : raw;
+    const titleMatch = /\\title\{([^}]+)\}/.exec(raw);
+    const authorMatch = /\\author\{([^}]+)\}/.exec(raw);
+
+    const blocks: Array<{
+      type: "title" | "author" | "h1" | "h2" | "h3" | "p" | "item";
+      text: string;
+      lineNumber: number;
+    }> = [];
+
+    if (titleMatch) {
+      blocks.push({ type: "title", text: titleMatch[1], lineNumber: 1 });
+    }
+    if (authorMatch) {
+      blocks.push({ type: "author", text: authorMatch[1], lineNumber: 1 });
+    }
+
+    const lines = body.split(/\r?\n/);
+    let paragraphBuf: string[] = [];
+    let paragraphStart = 1;
+
+    const flushPara = () => {
+      const joined = paragraphBuf.join(" ").trim();
+      if (joined) {
+        blocks.push({ type: "p", text: joined, lineNumber: paragraphStart });
+      }
+      paragraphBuf = [];
+    };
+
+    lines.forEach((rawLine, idx) => {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("%")) {
+        flushPara();
+        return;
+      }
+      if (
+        /^\\(maketitle|newpage|clearpage|tableofcontents|bibliographystyle|bibliography|begin\{|end\{|centering|label\{|addcontentsline)/.test(
+          line
+        )
+      ) {
+        flushPara();
+        return;
+      }
+      const sec = /^\\section\*?(?:\[[^\]]*\])?\{(.+)\}/.exec(line);
+      if (sec) {
+        flushPara();
+        blocks.push({ type: "h1", text: sec[1], lineNumber: idx + 1 });
+        return;
+      }
+      const subsec = /^\\subsection\*?(?:\[[^\]]*\])?\{(.+)\}/.exec(line);
+      if (subsec) {
+        flushPara();
+        blocks.push({ type: "h2", text: subsec[1], lineNumber: idx + 1 });
+        return;
+      }
+      const subsub = /^\\subsubsection\*?(?:\[[^\]]*\])?\{(.+)\}/.exec(line);
+      if (subsub) {
+        flushPara();
+        blocks.push({ type: "h3", text: subsub[1], lineNumber: idx + 1 });
+        return;
+      }
+      const itemM = /^\\item\s+(.+)/.exec(line);
+      if (itemM) {
+        flushPara();
+        blocks.push({ type: "item", text: itemM[1], lineNumber: idx + 1 });
+        return;
+      }
+      if (paragraphBuf.length === 0) paragraphStart = idx + 1;
+      paragraphBuf.push(line);
+    });
+    flushPara();
+    return blocks;
+  }, [viewMode, file?.content]);
+
   return (
-    <section className="relative flex h-full w-full flex-col bg-surface text-main">
-      {/* Editor Tab Bar (Tombol Compile kini menyatu di panel Compiled PDF) */}
-      <div className="flex h-11 shrink-0 items-center justify-between border-b border-subtle bg-panel px-2 gap-2">
-        <div className="flex items-center gap-1 overflow-x-auto no-scrollbar min-w-0 flex-1 py-1">
+    <section className="relative flex h-full w-full flex-col bg-panel text-main">
+      {/* Row 1: Overleaf-Style File Tabs Strip */}
+      <div className="flex h-9 shrink-0 items-end justify-between border-b border-subtle bg-app px-1.5 gap-1">
+        <div className="flex items-end gap-0.5 overflow-x-auto no-scrollbar min-w-0 flex-1 pt-1">
           {openTabs.map((tab) => {
             const isTabActive = file?.id === tab.id;
             return (
               <div
                 key={tab.id}
                 onClick={() => onSelectTab(tab.id)}
-                className={`group flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs cursor-pointer shrink-0 border transition ${
+                className={`group flex h-8 items-center gap-1.5 rounded-t-md px-3 text-xs cursor-pointer shrink-0 border-x border-t transition ${
                   isTabActive
-                    ? "bg-surface border-accent/50 text-main font-semibold shadow-sm"
-                    : "bg-app/60 border-subtle text-secondary hover:bg-hover hover:text-main"
+                    ? "bg-panel border-subtle text-main font-semibold border-t-2 border-t-[#27b863]"
+                    : "bg-app/60 border-transparent text-secondary hover:bg-hover/60 hover:text-main"
                 }`}
               >
                 {renderTabIcon(tab.kind)}
-                <span className="max-w-[150px] truncate font-mono text-[11px]">
+                <span className="max-w-[180px] truncate text-[12px]">
                   {tab.folder ? `${tab.folder}/` : ""}
                   {tab.name}
                 </span>
                 {tab.id === mainDocumentFileId && (
                   <span
                     title="Dokumen Utama (Main Document)"
-                    className="text-amber-500 shrink-0"
+                    className="text-amber-400 shrink-0"
                   >
                     <Star className="w-2.5 h-2.5 fill-current" />
                   </span>
@@ -427,47 +716,262 @@ export default function LatexEditor({
               </div>
             );
           })}
+
+          <button
+            type="button"
+            onClick={onCreateNewTex}
+            title="Buat file .tex baru"
+            className="mb-1 ml-1 rounded p-1 text-muted hover:bg-hover hover:text-main transition shrink-0"
+          >
+            <Plus className="w-3.5 h-3.5" />
+          </button>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
-          {file && !isBinaryAsset && (
-            <span className="text-[11px] text-muted hidden sm:inline mr-1">
-              Ln {cursorPos.line}, Col {cursorPos.col}
-            </span>
-          )}
+        {file && !isBinaryAsset && (
+          <span className="pb-1.5 pr-1 text-[10.5px] text-muted hidden xl:inline shrink-0 font-mono">
+            Ln {cursorPos.line}, Col {cursorPos.col}
+          </span>
+        )}
+      </div>
 
-          <div className="flex items-center gap-0.5 border-l border-subtle pl-1">
+      {/* Row 2: Overleaf Rich Formatting & Code/Visual Mode Toolbar */}
+      {file && !isBinaryAsset && (
+        <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-subtle bg-panel px-2.5">
+          {/* Left formatting controls */}
+          <div className="flex items-center gap-0.5 overflow-x-auto no-scrollbar">
             <button
               type="button"
-              disabled={!canMoveLeft}
-              onClick={onMovePaneLeft}
-              title="Geser panel Editor ke kiri"
-              className="rounded p-1 text-muted hover:bg-hover hover:text-main disabled:opacity-25"
+              onClick={() => {
+                if (detectedCitation) {
+                  onVerifyCitation(
+                    detectedCitation,
+                    selectedKey || detectedCitation.activeKey
+                  );
+                } else {
+                  runEditorCommand("cite");
+                }
+              }}
+              title={
+                detectedCitation
+                  ? `AI Cek Sitasi (${detectedCitation.activeKey})`
+                  : "Sisipkan sitasi \\cite{}"
+              }
+              className={`rounded p-1.5 transition ${
+                detectedCitation
+                  ? "text-[#27b863] bg-[#239b56]/15 hover:bg-[#239b56]/25"
+                  : "text-secondary hover:bg-hover hover:text-main"
+              }`}
             >
-              <ArrowLeft className="w-3.5 h-3.5" />
+              <Sparkles className="w-3.5 h-3.5" />
+            </button>
+
+            <div className="mx-1 h-4 w-px bg-subtle" />
+
+            <button
+              type="button"
+              onClick={() => runEditorCommand("undo")}
+              title="Undo (Ctrl+Z)"
+              className="rounded p-1.5 text-secondary hover:bg-hover hover:text-main transition"
+            >
+              <Undo2 className="w-3.5 h-3.5" />
             </button>
             <button
               type="button"
-              disabled={!canMoveRight}
-              onClick={onMovePaneRight}
-              title="Geser panel Editor ke kanan"
-              className="rounded p-1 text-muted hover:bg-hover hover:text-main disabled:opacity-25"
+              onClick={() => runEditorCommand("redo")}
+              title="Redo (Ctrl+Y)"
+              className="rounded p-1.5 text-secondary hover:bg-hover hover:text-main transition"
             >
-              <ArrowRight className="w-3.5 h-3.5" />
+              <Redo2 className="w-3.5 h-3.5" />
+            </button>
+
+            <div className="mx-1 h-4 w-px bg-subtle" />
+
+            {/* Heading TT Dropdown */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsHeadingMenuOpen((p) => !p);
+                  setIsMoreInsertOpen(false);
+                }}
+                title="Sisipkan Heading (Section / Subsection)"
+                className="inline-flex items-center gap-0.5 rounded px-1.5 py-1 text-secondary hover:bg-hover hover:text-main transition"
+              >
+                <Type className="w-3.5 h-3.5" />
+                <ChevronDown className="w-3 h-3" />
+              </button>
+              {isHeadingMenuOpen && (
+                <div className="absolute left-0 top-full mt-1 w-40 rounded-lg border border-subtle bg-panel p-1 shadow-xl z-40">
+                  {(
+                    [
+                      ["section", "\\section{}"],
+                      ["subsection", "\\subsection{}"],
+                      ["subsubsection", "\\subsubsection{}"],
+                    ] as const
+                  ).map(([cmd, label]) => (
+                    <button
+                      key={cmd}
+                      type="button"
+                      onClick={() => {
+                        setIsHeadingMenuOpen(false);
+                        runEditorCommand(cmd);
+                      }}
+                      className="w-full rounded px-2.5 py-1.5 text-left font-mono text-[11px] text-main hover:bg-hover transition"
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => runEditorCommand("bold")}
+              title="Tebal (\\textbf{})"
+              className="rounded p-1.5 text-secondary hover:bg-hover hover:text-main transition"
+            >
+              <Bold className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => runEditorCommand("italic")}
+              title="Miring (\\textit{})"
+              className="rounded p-1.5 text-secondary hover:bg-hover hover:text-main transition"
+            >
+              <Italic className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => runEditorCommand("itemize")}
+              title="Daftar Butir (\\begin{itemize})"
+              className="rounded p-1.5 text-secondary hover:bg-hover hover:text-main transition"
+            >
+              <List className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => runEditorCommand("math")}
+              title="Rumus Matematika ($...$)"
+              className="rounded p-1.5 text-secondary hover:bg-hover hover:text-main transition"
+            >
+              <Omega className="w-3.5 h-3.5" />
+            </button>
+
+            {/* More Insert (...) */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsMoreInsertOpen((p) => !p);
+                  setIsHeadingMenuOpen(false);
+                }}
+                title="Sisipkan Sitasi, Gambar, Tabel, atau Persamaan"
+                className="rounded p-1.5 text-secondary hover:bg-hover hover:text-main transition"
+              >
+                <MoreHorizontal className="w-3.5 h-3.5" />
+              </button>
+              {isMoreInsertOpen && (
+                <div className="absolute left-0 top-full mt-1 w-44 rounded-lg border border-subtle bg-panel p-1 shadow-xl z-40">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsMoreInsertOpen(false);
+                      runEditorCommand("cite");
+                    }}
+                    className="w-full flex items-center gap-2 rounded px-2.5 py-1.5 text-xs text-main hover:bg-hover"
+                  >
+                    <Quote className="w-3.5 h-3.5 text-cite" />
+                    <span>Sisipkan Sitasi</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsMoreInsertOpen(false);
+                      runEditorCommand("figure");
+                    }}
+                    className="w-full flex items-center gap-2 rounded px-2.5 py-1.5 text-xs text-main hover:bg-hover"
+                  >
+                    <ImageIcon className="w-3.5 h-3.5 text-emerald-500" />
+                    <span>Sisipkan Figure</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsMoreInsertOpen(false);
+                      runEditorCommand("table");
+                    }}
+                    className="w-full flex items-center gap-2 rounded px-2.5 py-1.5 text-xs text-main hover:bg-hover"
+                  >
+                    <Table2 className="w-3.5 h-3.5 text-sky-400" />
+                    <span>Sisipkan Tabel</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsMoreInsertOpen(false);
+                      runEditorCommand("equation");
+                    }}
+                    className="w-full flex items-center gap-2 rounded px-2.5 py-1.5 text-xs text-main hover:bg-hover"
+                  >
+                    <Omega className="w-3.5 h-3.5 text-purple-400" />
+                    <span>Blok Equation</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Right side: [Code | Visual] pill + Search icon */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            {file.kind === "tex" && (
+              <div className="inline-flex items-center rounded-md border border-subtle bg-app p-0.5 text-[11px] font-semibold">
+                <button
+                  type="button"
+                  onClick={() => setViewMode("code")}
+                  className={`rounded px-2.5 py-0.5 transition ${
+                    viewMode === "code"
+                      ? "bg-[#1e7a44] text-white shadow-2xs"
+                      : "text-secondary hover:text-main"
+                  }`}
+                >
+                  Code
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewMode("visual")}
+                  className={`rounded px-2.5 py-0.5 transition ${
+                    viewMode === "visual"
+                      ? "bg-[#1e7a44] text-white shadow-2xs"
+                      : "text-secondary hover:text-main"
+                  }`}
+                >
+                  Visual
+                </button>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => runEditorCommand("find")}
+              title="Cari di dalam file (Ctrl+F)"
+              className="rounded p-1.5 text-secondary hover:bg-hover hover:text-main transition"
+            >
+              <Search className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
-      </div>
+      )}
 
-      {/* Konten Editor / Pratinjau Gambar & Aset PDF */}
+      {/* Konten Editor / Visual Mode / Pratinjau Gambar & Aset PDF */}
       {!file ? (
-        <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
+        <div className="flex flex-1 flex-col items-center justify-center p-8 text-center bg-surface">
           <FileCode2 className="w-10 h-10 text-muted mb-3" />
           <p className="text-sm font-medium text-main">
             Tidak ada tab file yang terbuka
           </p>
           <p className="mt-1 text-xs text-secondary max-w-xs">
-            Pilih file dari panel <strong>LaTeX</strong> atau buat file{" "}
+            Pilih file dari panel <strong>File tree</strong> atau buat file{" "}
             <code>.tex</code> baru.
           </p>
           <button
@@ -531,6 +1035,116 @@ export default function LatexEditor({
             )}
           </div>
         </div>
+      ) : viewMode === "visual" && file.kind === "tex" ? (
+        <div className="flex-1 overflow-y-auto bg-white text-slate-800 px-8 py-7">
+          <div className="mx-auto max-w-2xl space-y-4">
+            <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
+              <span>
+                Mode pratinjau <strong>Visual</strong> — klik sitasi{" "}
+                <code>[key]</code> untuk cek AI, atau beralih ke{" "}
+                <strong>Code</strong> untuk mengedit sumber LaTeX.
+              </span>
+              <button
+                type="button"
+                onClick={() => setViewMode("code")}
+                className="shrink-0 rounded bg-[#1f8a4c] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#19733f]"
+              >
+                Edit Code
+              </button>
+            </div>
+
+            {visualBlocks.length === 0 ? (
+              <p className="text-sm text-slate-400 italic py-10 text-center">
+                Belum ada konten dokumen untuk ditampilkan dalam mode Visual.
+              </p>
+            ) : (
+              visualBlocks.map((b, i) => {
+                const handleVisualCiteClick = (key: string) => {
+                  onVerifyCitation(
+                    {
+                      sentence: b.text,
+                      citationKeys: [key],
+                      activeKey: key,
+                      startOffset: 0,
+                      endOffset: b.text.length,
+                      lineNumber: b.lineNumber,
+                    },
+                    key
+                  );
+                };
+
+                if (b.type === "title") {
+                  return (
+                    <h1
+                      key={i}
+                      className="text-2xl font-bold text-slate-900 text-center pt-2"
+                    >
+                      {b.text}
+                    </h1>
+                  );
+                }
+                if (b.type === "author") {
+                  return (
+                    <p
+                      key={i}
+                      className="text-sm text-slate-600 text-center pb-3 border-b border-slate-200"
+                    >
+                      {b.text}
+                    </p>
+                  );
+                }
+                if (b.type === "h1") {
+                  return (
+                    <h2
+                      key={i}
+                      className="text-lg font-bold text-slate-900 pt-3"
+                    >
+                      {renderInlineLatexVisual(b.text, handleVisualCiteClick)}
+                    </h2>
+                  );
+                }
+                if (b.type === "h2") {
+                  return (
+                    <h3
+                      key={i}
+                      className="text-base font-semibold text-slate-800 pt-2"
+                    >
+                      {renderInlineLatexVisual(b.text, handleVisualCiteClick)}
+                    </h3>
+                  );
+                }
+                if (b.type === "h3") {
+                  return (
+                    <h4
+                      key={i}
+                      className="text-sm font-semibold text-slate-700 pt-1"
+                    >
+                      {renderInlineLatexVisual(b.text, handleVisualCiteClick)}
+                    </h4>
+                  );
+                }
+                if (b.type === "item") {
+                  return (
+                    <div
+                      key={i}
+                      className="flex items-start gap-2 pl-4 text-sm leading-relaxed text-slate-700"
+                    >
+                      <span className="mt-1.5 h-1.5 w-1.5 rounded-full bg-slate-500 shrink-0" />
+                      <span>
+                        {renderInlineLatexVisual(b.text, handleVisualCiteClick)}
+                      </span>
+                    </div>
+                  );
+                }
+                return (
+                  <p key={i} className="text-sm leading-relaxed text-slate-700">
+                    {renderInlineLatexVisual(b.text, handleVisualCiteClick)}
+                  </p>
+                );
+              })
+            )}
+          </div>
+        </div>
       ) : (
         <div ref={editorContainerRef} className="relative flex-1 min-h-0">
           <Editor
@@ -547,7 +1161,7 @@ export default function LatexEditor({
               wordWrap: "on",
               minimap: { enabled: false },
               lineNumbersMinChars: 3,
-              padding: { top: 16, bottom: 36 },
+              padding: { top: 14, bottom: 36 },
               scrollBeyondLastLine: false,
               smoothScrolling: true,
               automaticLayout: true,

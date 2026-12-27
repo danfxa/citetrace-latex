@@ -24,25 +24,25 @@
   --scrollbar-thumb: #c7c1b3;
 }
 
-/* Optional Soft Charcoal Dark Theme (muted Nord/One-Dark tones, zero harsh contrast) */
+/* Overleaf-inspired Slate Charcoal Dark Theme */
 [data-theme="soft-dark"] {
   color-scheme: dark;
-  --bg-app: #1c1f24;
-  --bg-panel: #23272e;
-  --bg-surface: #21252b;
-  --bg-hover: #2c313a;
-  --bg-active: #2a3b37;
-  --border-subtle: #323842;
-  --border-strong: #434b57;
-  --text-main: #d7dae0;
-  --text-secondary: #a3aab5;
-  --text-muted: #767e8a;
-  --accent-primary: #45937c;
-  --accent-primary-hover: #52a68d;
-  --accent-cite: #dfac68;
-  --accent-cite-bg: #362e23;
-  --scrollbar-track: #23272e;
-  --scrollbar-thumb: #3e4451;
+  --bg-app: #14191f;
+  --bg-panel: #192029;
+  --bg-surface: #1e252f;
+  --bg-hover: #252e3b;
+  --bg-active: #1e7a44;
+  --border-subtle: #283240;
+  --border-strong: #374456;
+  --text-main: #e6edf3;
+  --text-secondary: #9aa7b8;
+  --text-muted: #707e91;
+  --accent-primary: #1f8a4c;
+  --accent-primary-hover: #19733f;
+  --accent-cite: #e5a957;
+  --accent-cite-bg: #332a1d;
+  --scrollbar-track: #14191f;
+  --scrollbar-thumb: #323d4d;
 }
 
 body {

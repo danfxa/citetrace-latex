@@ -4,12 +4,14 @@ import React, { useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import {
   AlertCircle,
-  ArrowLeft,
-  ArrowRight,
   CheckCircle2,
+  ChevronDown,
   Columns2,
+  Download,
+  ExternalLink,
   Eye,
   FileSearch,
+  FileText,
   FileUp,
   FolderKanban,
   Loader2,
@@ -73,10 +75,6 @@ export default function PdfPane({
   splitRatio,
   onChangeSplitRatio,
   isParentResizing,
-  canMoveLeft,
-  canMoveRight,
-  onMovePaneLeft,
-  onMovePaneRight,
   compileTargetFile,
   mainDocumentFile,
   isCompiling,
@@ -100,6 +98,8 @@ export default function PdfPane({
   const quickPdfInputRef = useRef<HTMLInputElement>(null);
   const splitContainerRef = useRef<HTMLDivElement>(null);
   const [isSplittingVertical, setIsSplittingVertical] = useState(false);
+  const [isCompileMenuOpen, setIsCompileMenuOpen] = useState(false);
+  const [showLogsDrawer, setShowLogsDrawer] = useState(false);
 
   const startVerticalDrag = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -132,17 +132,16 @@ export default function PdfPane({
     onCompile();
   };
 
+  const issueCount = (compileError ? 1 : 0) + (compileNotice ? 1 : 0);
+
   const renderCompiledViewer = () => (
     <div className="flex h-full w-full flex-col bg-app">
-      {/* Sub-bar Info Target Kompilasi pada Panel Compiled PDF */}
-      <div className="flex h-8 shrink-0 items-center justify-between border-b border-subtle bg-panel/80 px-3 text-[11px] text-secondary gap-2">
+      {/* Row 2: Overleaf-style PDF Controls Strip */}
+      <div className="flex h-9 shrink-0 items-center justify-between border-b border-subtle bg-surface px-3 text-[11px] text-secondary gap-2">
         <div className="flex items-center gap-2 truncate">
           {compiledFromFileName && compiledPdfUrl ? (
-            <span className="truncate">
-              Hasil kompilasi:{" "}
-              <code className="text-accent font-mono font-semibold">
-                {compiledFromFileName}
-              </code>
+            <span className="truncate font-medium text-main">
+              {compiledFromFileName}
             </span>
           ) : compileTargetFile ? (
             <span className="truncate">
@@ -157,58 +156,49 @@ export default function PdfPane({
 
           {mainDocumentFile && (
             <span
-              title={`Dokumen Utama: ${mainDocumentFile.name}. Jika kompilasi file aktif error, sistem otomatis beralih mengompilasi file ini.`}
-              className="hidden sm:inline-flex items-center gap-1 rounded bg-amber-500/15 border border-amber-500/30 px-1.5 py-0.2 text-[10px] font-medium text-amber-600 dark:text-amber-400"
+              title={`Dokumen Utama: ${mainDocumentFile.name}`}
+              className="hidden sm:inline-flex items-center gap-1 rounded bg-amber-500/15 border border-amber-500/30 px-1.5 py-0.5 text-[10px] font-medium text-amber-400"
             >
-              <Star className="w-2.5 h-2.5 fill-current text-amber-500" />
-              Main: <strong className="font-mono">{mainDocumentFile.name}</strong>
+              <Star className="w-2.5 h-2.5 fill-current text-amber-400" />
+              <span className="font-mono">{mainDocumentFile.name}</span>
             </span>
           )}
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
-          {mainDocumentFile &&
-            compileTargetFile &&
-            mainDocumentFile.id !== compileTargetFile.id &&
-            onCompileMainDocument && (
-              <button
-                type="button"
-                disabled={isCompiling}
-                onClick={onCompileMainDocument}
-                title={`Kompilasi Dokumen Utama: ${mainDocumentFile.name}`}
-                className="inline-flex items-center gap-1 rounded bg-surface border border-subtle px-2 py-0.5 text-[10px] font-semibold text-secondary hover:text-main hover:bg-hover disabled:opacity-50 transition"
+          {compiledPdfUrl && (
+            <>
+              <a
+                href={compiledPdfUrl}
+                download={
+                  compiledFromFileName
+                    ? compiledFromFileName.replace(/\.tex$/i, ".pdf")
+                    : "document.pdf"
+                }
+                title="Unduh PDF hasil kompilasi"
+                className="rounded p-1.5 text-secondary hover:bg-hover hover:text-main transition"
               >
-                <Star className="w-2.5 h-2.5 fill-current text-amber-500" />
-                <span>Compile Main</span>
-              </button>
-            )}
-
-          {compileTargetFile && (
-            <button
-              type="button"
-              disabled={isCompiling}
-              onClick={handleTriggerCompile}
-              className="inline-flex items-center gap-1 rounded bg-accent px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-accent-hover disabled:opacity-50 transition"
-            >
-              {isCompiling ? (
-                <Loader2 className="w-3 h-3 animate-spin" />
-              ) : (
-                <RefreshCw className="w-3 h-3" />
-              )}
-              <span>
-                {isCompiling
-                  ? "Compiling..."
-                  : `Recompile ${compileTargetFile.name}`}
-              </span>
-            </button>
+                <Download className="w-3.5 h-3.5" />
+              </a>
+              <a
+                href={compiledPdfUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                title="Buka PDF di tab baru"
+                className="rounded p-1.5 text-secondary hover:bg-hover hover:text-main transition"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+            </>
           )}
         </div>
       </div>
 
-      {compileNotice && (
-        <div className="m-3 flex items-start justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-300">
+      {/* Collapsible / Automatic Compile Notices & Errors */}
+      {(compileNotice || (showLogsDrawer && compileNotice)) && (
+        <div className="mx-3 mt-2.5 flex items-start justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-300">
           <div className="flex items-start gap-2">
-            <CheckCircle2 className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400 mt-0.5" />
+            <CheckCircle2 className="w-4 h-4 shrink-0 text-amber-400 mt-0.5" />
             <span className="leading-relaxed">{compileNotice}</span>
           </div>
           {onClearCompileNotice && (
@@ -225,9 +215,9 @@ export default function PdfPane({
       )}
 
       {compileError && (
-        <div className="m-3 flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-700">
-          <AlertCircle className="w-4 h-4 shrink-0 text-rose-600 mt-0.5" />
-          <div className="whitespace-pre-wrap font-mono text-[11px]">
+        <div className="mx-3 mt-2.5 max-h-56 overflow-y-auto flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-300">
+          <AlertCircle className="w-4 h-4 shrink-0 text-rose-400 mt-0.5" />
+          <div className="whitespace-pre-wrap font-mono text-[11px] leading-relaxed">
             {compileError}
           </div>
         </div>
@@ -237,50 +227,38 @@ export default function PdfPane({
         <iframe
           src={compiledPdfUrl}
           title="Compiled LaTeX PDF"
-          className={`h-full w-full border-0 bg-surface ${
+          className={`h-full w-full flex-1 border-0 bg-white ${
             disableIframePointers ? "pointer-events-none" : ""
           }`}
         />
       ) : (
-        <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
-          <div className="rounded-2xl border border-subtle bg-surface p-6 max-w-sm shadow-sm">
-            <Eye className="w-8 h-8 text-accent mx-auto mb-3" />
+        <div className="flex flex-1 flex-col items-center justify-center p-8 text-center bg-[#232b36]/20">
+          <div className="rounded-xl border border-subtle bg-panel p-6 max-w-sm shadow-md">
+            <Eye className="w-8 h-8 text-[#27b863] mx-auto mb-3" />
             <h3 className="text-sm font-semibold text-main">
               Compiled PDF Preview
             </h3>
             <p className="mt-1.5 text-xs text-secondary leading-relaxed">
-              Kompilasi tab aktif{" "}
-              <code className="font-mono text-accent font-semibold">
+              Klik{" "}
+              <strong className="text-[#27b863]">Recompile</strong> untuk
+              mengompilasi{" "}
+              <code className="font-mono text-main font-semibold">
                 {compileTargetFile?.name ?? ".tex"}
               </code>{" "}
-              {mainDocumentFile && mainDocumentFile.id !== compileTargetFile?.id && (
-                <>
-                  atau Dokumen Utama{" "}
-                  <code className="font-mono text-amber-600 font-semibold">
-                    {mainDocumentFile.name}
-                  </code>
-                </>
-              )}{" "}
-              untuk menampilkan hasil dokumen PDF di sini. Jika file aktif mengalami error (misal sub-file), sistem otomatis mengompilasi Dokumen Utama.
+              dan menampilkan pratinjau dokumen PDF di sini.
             </p>
             <button
               type="button"
               disabled={isCompiling || !compileTargetFile}
               onClick={handleTriggerCompile}
-              className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-accent px-4 py-2 text-xs font-semibold text-white shadow-xs hover:bg-accent-hover disabled:opacity-50 transition"
+              className="mt-4 inline-flex items-center gap-1.5 rounded-md bg-[#1f8a4c] hover:bg-[#19733f] px-4 py-2 text-xs font-semibold text-white shadow-xs disabled:opacity-50 transition"
             >
               {isCompiling ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
               ) : (
-                <Play className="w-3.5 h-3.5 fill-current" />
+                <RefreshCw className="w-3.5 h-3.5" />
               )}
-              <span>
-                {isCompiling
-                  ? `Compiling ${compileTargetFile?.name ?? ""}...`
-                  : compileTargetFile
-                  ? `Compile ${compileTargetFile.name}`
-                  : "Compile PDF"}
-              </span>
+              <span>{isCompiling ? "Compiling..." : "Recompile"}</span>
             </button>
           </div>
         </div>
@@ -290,7 +268,7 @@ export default function PdfPane({
 
   const renderSourceViewer = () => (
     <div className="flex h-full w-full flex-col bg-app min-h-0">
-      <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-subtle bg-panel px-3">
+      <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-subtle bg-surface px-3">
         <div className="flex items-center gap-2 min-w-0 flex-1">
           <span className="text-[11px] font-medium text-secondary shrink-0">
             PDF Sumber:
@@ -299,7 +277,7 @@ export default function PdfPane({
             <select
               value={selectedPdfId ?? referencePdfs[0].id}
               onChange={(e) => onSelectPdfId(e.target.value)}
-              className="max-w-[210px] truncate rounded bg-surface border border-subtle px-2 py-0.5 text-xs text-main focus:outline-none focus:border-cite"
+              className="max-w-[210px] truncate rounded bg-panel border border-subtle px-2 py-0.5 text-xs text-main focus:outline-none focus:border-cite"
             >
               {referencePdfs.map((p) => (
                 <option key={p.id} value={p.id}>
@@ -342,7 +320,7 @@ export default function PdfPane({
             type="button"
             onClick={onOpenPdfManager}
             title="Buka panel manajemen Referensi PDF"
-            className="inline-flex items-center gap-1 rounded bg-surface border border-subtle px-2 py-0.5 text-[11px] text-main hover:bg-hover transition"
+            className="inline-flex items-center gap-1 rounded bg-panel border border-subtle px-2 py-0.5 text-[11px] text-main hover:bg-hover transition"
           >
             <FolderKanban className="w-3 h-3 text-cite" />
             Kelola
@@ -368,94 +346,142 @@ export default function PdfPane({
   );
 
   return (
-    <section className="flex h-full w-full flex-col bg-app text-main">
-      {/* Toolbar Atas Panel PDF: Tombol Compile Menyatu dengan Compiled PDF */}
-      <div className="flex h-11 shrink-0 items-center justify-between border-b border-subtle bg-panel px-2.5 gap-2">
-        <div className="flex items-center gap-1.5 min-w-0 overflow-x-auto no-scrollbar">
-          {/* Kapsul Terpadu: [Compiled PDF | Compile] */}
-          <div className="inline-flex items-center rounded-lg border border-subtle bg-app p-0.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => onChangeMode("compiled")}
-              className={`inline-flex items-center gap-1.5 rounded-l-md px-2.5 py-1 text-xs font-semibold transition ${
-                mode === "compiled"
-                  ? "bg-surface text-accent shadow-2xs"
-                  : "text-secondary hover:text-main"
-              }`}
-            >
-              <Eye className="w-3.5 h-3.5" />
-              <span>Compiled PDF</span>
-            </button>
-
+    <section className="flex h-full w-full flex-col bg-panel text-main">
+      {/* Row 1: Overleaf-Style Top Recompile Action Bar */}
+      <div className="flex h-9 shrink-0 items-center justify-between border-b border-subtle bg-panel px-2.5 gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          {/* Emerald Overleaf "Recompile v" Split Button */}
+          <div className="relative inline-flex items-center rounded-md bg-[#1f8a4c] text-white shadow-2xs shrink-0">
             <button
               type="button"
               onClick={handleTriggerCompile}
               disabled={isCompiling || !compileTargetFile}
               title={
                 compileTargetFile
-                  ? `Compile tab aktif: ${compileTargetFile.name}`
-                  : "Pilih tab .tex untuk dikompilasi"
+                  ? `Compile ${compileTargetFile.name}`
+                  : "Pilih file .tex"
               }
-              className="ml-0.5 inline-flex items-center gap-1 rounded-md bg-accent px-2.5 py-1 text-xs font-semibold text-white shadow-2xs hover:bg-accent-hover disabled:opacity-50 transition"
+              className="inline-flex items-center gap-1.5 rounded-l-md px-3 py-1 text-xs font-semibold hover:bg-[#19733f] disabled:opacity-50 transition"
             >
               {isCompiling ? (
-                <Loader2 className="w-3 h-3 animate-spin" />
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
               ) : (
-                <Play className="w-3 h-3 fill-current" />
+                <RefreshCw className="w-3.5 h-3.5" />
               )}
-              <span>{isCompiling ? "Compiling..." : "Compile"}</span>
+              <span>{isCompiling ? "Compiling..." : "Recompile"}</span>
             </button>
-          </div>
-
-          {/* Switcher Source PDF & Split View */}
-          <div className="inline-flex rounded-lg bg-app p-0.5 border border-subtle shrink-0">
             <button
               type="button"
-              onClick={() => onChangeMode("source")}
-              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold transition ${
-                mode === "source"
-                  ? "bg-surface text-cite shadow-2xs"
-                  : "text-secondary hover:text-main"
-              }`}
+              onClick={() => setIsCompileMenuOpen((p) => !p)}
+              disabled={isCompiling}
+              title="Opsi kompilasi"
+              className="border-l border-white/20 rounded-r-md px-1.5 py-1 hover:bg-[#19733f] disabled:opacity-50 transition"
             >
-              <FileSearch className="w-3.5 h-3.5" />
-              <span>Source PDF ({referencePdfs.length})</span>
+              <ChevronDown className="w-3.5 h-3.5" />
             </button>
 
-            <button
-              type="button"
-              onClick={() => onChangeMode("split")}
-              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold transition ${
-                mode === "split"
-                  ? "bg-surface text-main shadow-2xs"
-                  : "text-secondary hover:text-main"
-              }`}
-            >
-              <Columns2 className="w-3.5 h-3.5 rotate-90" />
-              <span>Split</span>
-            </button>
+            {isCompileMenuOpen && (
+              <div className="absolute left-0 top-full mt-1 w-52 rounded-lg border border-subtle bg-panel p-1 text-main shadow-xl z-40">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsCompileMenuOpen(false);
+                    handleTriggerCompile();
+                  }}
+                  className="w-full flex items-center gap-2 rounded px-2.5 py-1.5 text-xs hover:bg-hover text-left"
+                >
+                  <Play className="w-3.5 h-3.5 text-[#27b863]" />
+                  <span className="truncate">
+                    Compile{" "}
+                    <strong>{compileTargetFile?.name ?? "file aktif"}</strong>
+                  </span>
+                </button>
+                {mainDocumentFile && onCompileMainDocument && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsCompileMenuOpen(false);
+                      if (mode === "source") onChangeMode("compiled");
+                      onCompileMainDocument();
+                    }}
+                    className="w-full flex items-center gap-2 rounded px-2.5 py-1.5 text-xs hover:bg-hover text-left"
+                  >
+                    <Star className="w-3.5 h-3.5 text-amber-400 fill-current" />
+                    <span className="truncate">
+                      Compile Main (<strong>{mainDocumentFile.name}</strong>)
+                    </span>
+                  </button>
+                )}
+              </div>
+            )}
           </div>
-        </div>
 
-        {/* Tombol Geser Urutan Panel PDF */}
-        <div className="flex items-center gap-0.5 shrink-0">
+          {/* Logs / Errors Icon Badge (like Overleaf's red 5 badge next to Recompile) */}
           <button
             type="button"
-            disabled={!canMoveLeft}
-            onClick={onMovePaneLeft}
-            title="Geser panel PDF ke kiri"
-            className="rounded p-1 text-muted hover:bg-hover hover:text-main disabled:opacity-25"
+            onClick={() => setShowLogsDrawer((p) => !p)}
+            title={
+              compileError
+                ? "Ada error kompilasi — klik untuk melihat detail"
+                : "Log kompilasi bersih"
+            }
+            className="relative rounded p-1.5 text-secondary hover:bg-hover hover:text-main transition shrink-0"
           >
-            <ArrowLeft className="w-3.5 h-3.5" />
+            <FileText className="w-4 h-4" />
+            {issueCount > 0 && (
+              <span
+                className={`absolute -top-0.5 -right-0.5 flex h-3.5 min-w-[14px] items-center justify-center rounded-full px-1 text-[9px] font-bold text-white ${
+                  compileError ? "bg-rose-600" : "bg-amber-500"
+                }`}
+              >
+                {issueCount}
+              </span>
+            )}
+          </button>
+        </div>
+
+        {/* Right Compact Mode Switcher: Compiled | Source PDF (AI) | Split */}
+        <div className="inline-flex items-center rounded-md bg-app p-0.5 border border-subtle shrink-0 text-[11px] font-semibold">
+          <button
+            type="button"
+            onClick={() => onChangeMode("compiled")}
+            title="Tampilkan Compiled PDF"
+            className={`inline-flex items-center gap-1 rounded px-2 py-0.5 transition ${
+              mode === "compiled"
+                ? "bg-surface text-main shadow-2xs"
+                : "text-secondary hover:text-main"
+            }`}
+          >
+            <Eye className="w-3 h-3 text-[#27b863]" />
+            <span className="hidden sm:inline">PDF</span>
           </button>
           <button
             type="button"
-            disabled={!canMoveRight}
-            onClick={onMovePaneRight}
-            title="Geser panel PDF ke kanan"
-            className="rounded p-1 text-muted hover:bg-hover hover:text-main disabled:opacity-25"
+            onClick={() => onChangeMode("source")}
+            title="Tampilkan PDF Sumber Sitasi (AI Cek)"
+            className={`inline-flex items-center gap-1 rounded px-2 py-0.5 transition ${
+              mode === "source"
+                ? "bg-surface text-cite shadow-2xs"
+                : "text-secondary hover:text-main"
+            }`}
           >
-            <ArrowRight className="w-3.5 h-3.5" />
+            <FileSearch className="w-3 h-3" />
+            <span className="hidden sm:inline">
+              Source ({referencePdfs.length})
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeMode("split")}
+            title="Split Atas-Bawah (Compiled + Source PDF)"
+            className={`inline-flex items-center gap-1 rounded px-2 py-0.5 transition ${
+              mode === "split"
+                ? "bg-surface text-main shadow-2xs"
+                : "text-secondary hover:text-main"
+            }`}
+          >
+            <Columns2 className="w-3 h-3 rotate-90" />
+            <span className="hidden md:inline">Split</span>
           </button>
         </div>
       </div>

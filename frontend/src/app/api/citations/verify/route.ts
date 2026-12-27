@@ -2,6 +2,9 @@ import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { BoundingBox, CandidateMatch } from "@/types/project";
 
+export const runtime = "nodejs";
+export const maxDuration = 60;
+
 interface ClientSentenceSpan {
   page_number: number;
   page_width: number;
@@ -242,44 +245,54 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Primary Cloud Path: Browser-extracted PDF sentences + Google Gemini Embeddings
+    // Primary Cloud Path: 2-Stage Hybrid Retrieval (Local TF-IDF Pre-Filter -> Gemini Embedding Top-18 Rerank)
+    // Slashes Gemini Free-Tier RPM/RPD consumption by 80-95% (max 19 requests/click instead of 80-400)
     if (Array.isArray(payload.sentences) && payload.sentences.length > 0) {
-      // Cap to 400 sentences per PDF to stay fast & well within Gemini free tier RPM/TPM
-      const sentences = payload.sentences.slice(0, 400);
+      const sentences = payload.sentences.slice(0, 600);
       const geminiKey =
         process.env.GEMINI_API_KEY?.trim() ||
         process.env.GOOGLE_API_KEY?.trim();
 
-      let scores: number[];
+      // Stage 1: Instant local TF-IDF scoring across all extracted sentences (0 API quota used)
+      const lexicalScores = lexicalScoreSentences(
+        cleanedQuery,
+        sentences.map((s) => s.text)
+      );
+
+      let finalScores: number[] = lexicalScores;
       let engineUsed = "lexical-fallback";
       let geminiWarning: string | undefined;
 
       if (geminiKey) {
         try {
-          const corpusHash = crypto
+          // Select only top 18 lexical candidates for Gemini semantic reranking (<= 19 total RPM/RPD!)
+          const RERANK_LIMIT = 18;
+          const candidateIndices = lexicalScores
+            .map((score, idx) => ({ score, idx }))
+            .sort((a, b) => b.score - a.score)
+            .slice(0, Math.min(RERANK_LIMIT, sentences.length))
+            .map((item) => item.idx);
+
+          const candidateKey = crypto
             .createHash("sha256")
             .update(payload.pdf_filename ?? "")
             .update(":")
-            .update(String(sentences.length))
-            .update(":")
-            .update(sentences[0]?.text ?? "")
-            .update(":")
-            .update(sentences[sentences.length - 1]?.text ?? "")
+            .update(candidateIndices.map((i) => sentences[i].text.slice(0, 40)).join("|"))
             .digest("hex");
 
-          let corpusEmbeddings = getCachedCorpus(corpusHash);
+          let candidateEmbeddings = getCachedCorpus(candidateKey);
           let modelUsed =
             process.env.GEMINI_EMBEDDING_MODEL?.trim() || "gemini-embedding-001";
 
-          if (!corpusEmbeddings) {
+          if (!candidateEmbeddings) {
             const embedded = await embedWithGeminiFallback(
-              sentences.map((s) => s.text),
+              candidateIndices.map((i) => sentences[i].text),
               geminiKey,
               "RETRIEVAL_DOCUMENT"
             );
-            corpusEmbeddings = embedded.embeddings;
+            candidateEmbeddings = embedded.embeddings;
             modelUsed = embedded.modelUsed;
-            setCachedCorpus(corpusHash, corpusEmbeddings);
+            setCachedCorpus(candidateKey, candidateEmbeddings);
           }
 
           const queryRes = await embedWithGeminiFallback(
@@ -288,27 +301,25 @@ export async function POST(req: NextRequest) {
             "RETRIEVAL_QUERY"
           );
           const queryVec = queryRes.embeddings[0];
-          scores = corpusEmbeddings.map((docVec) =>
-            cosineSimilarity(docVec, queryVec)
-          );
-          engineUsed = `gemini:${modelUsed}`;
+
+          // Build score array with Gemini semantic cosine scores for the reranked candidates
+          finalScores = sentences.map(() => -1);
+          candidateIndices.forEach((origIdx, pos) => {
+            finalScores[origIdx] = cosineSimilarity(
+              candidateEmbeddings![pos],
+              queryVec
+            );
+          });
+          engineUsed = `gemini-hybrid:${modelUsed}`;
         } catch (err) {
           // Graceful fallback to lexical scorer if Gemini API quota/key fails
           geminiWarning = err instanceof Error ? err.message : String(err);
-          scores = lexicalScoreSentences(
-            cleanedQuery,
-            sentences.map((s) => s.text)
-          );
+          finalScores = lexicalScores;
           engineUsed = "lexical-fallback";
         }
-      } else {
-        scores = lexicalScoreSentences(
-          cleanedQuery,
-          sentences.map((s) => s.text)
-        );
       }
 
-      const candidates = buildCandidates(sentences, scores, topK);
+      const candidates = buildCandidates(sentences, finalScores, topK);
 
       return NextResponse.json(
         {

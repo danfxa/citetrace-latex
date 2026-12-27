@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { getSessionUserFromRequest } from "@/lib/authStore";
 import {
   appendChangeLog,
   redeemInviteToken,
@@ -6,6 +7,7 @@ import {
 
 export async function POST(req: NextRequest) {
   try {
+    const sessionUser = getSessionUserFromRequest(req);
     const body = (await req.json()) as {
       token?: string;
       displayName?: string;
@@ -14,6 +16,7 @@ export async function POST(req: NextRequest) {
     };
 
     const clientUserId =
+      sessionUser?.id ||
       body.clientUserId?.trim() ||
       req.headers.get("x-citetrace-user-id")?.trim() ||
       undefined;
@@ -25,7 +28,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const displayName = body.displayName?.trim();
+    const displayName = body.displayName?.trim() || sessionUser?.name;
     if (!displayName) {
       return NextResponse.json(
         { error: "Nama tampilan kolaborator wajib diisi." },
@@ -36,7 +39,7 @@ export async function POST(req: NextRequest) {
     const result = await redeemInviteToken({
       token: body.token,
       displayName,
-      email: body.email,
+      email: body.email || sessionUser?.email,
       clientUserId,
     });
 

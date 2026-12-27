@@ -210,7 +210,7 @@ export default function LatexFileManager({
           indented ? "ml-3" : ""
         } ${
           isActive
-            ? "bg-active border-accent/40"
+            ? "bg-[#1e7a44] border-[#27b863]/40 text-white shadow-2xs"
             : "border-transparent hover:bg-hover"
         }`}
       >
@@ -288,7 +288,7 @@ export default function LatexFileManager({
               {renderFileIcon(file.kind)}
               <span
                 className={`truncate ${
-                  isActive ? "text-main font-semibold" : "text-secondary"
+                  isActive ? "text-white font-semibold" : "text-secondary"
                 }`}
               >
                 {file.name}

@@ -1,5 +1,5 @@
-import WorkspaceLayout from "@/components/WorkspaceLayout";
+import AppShell from "@/components/AppShell";
 
 export default function HomePage() {
-  return <WorkspaceLayout />;
+  return <AppShell />;
 }

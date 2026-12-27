@@ -206,21 +206,38 @@ export async function getAuthorizedProjectIdsForUser(
   const ids = new Set<string>();
   if (!safeUid || !isSupabaseEnabled()) return ids;
 
+  const isUuid =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      safeUid
+    );
   const marker = `uid:${safeUid}`;
-  const [memberRows, ownedProjRows] = await Promise.all([
+
+  const queries: Promise<Array<Record<string, unknown>>>[] = [
     supabaseFetch("project_members", {
       query: `joined_via_token=like.*${encodeURIComponent(marker)}*&select=project_id&limit=200`,
-    }) as Promise<Array<{ project_id: string }>>,
+    }) as Promise<Array<Record<string, unknown>>>,
     supabaseFetch("projects", {
       query: `id=like.${encodeURIComponent(`proj_${safeUid}_`)}*&select=id&limit=200`,
-    }) as Promise<Array<{ id: string }>>,
-  ]);
+    }) as Promise<Array<Record<string, unknown>>>,
+  ];
 
-  for (const r of memberRows ?? []) {
-    if (r.project_id) ids.add(String(r.project_id));
+  if (isUuid) {
+    queries.push(
+      supabaseFetch("projects", {
+        query: `owner_id=eq.${encodeURIComponent(safeUid)}&select=id&limit=200`,
+      }) as Promise<Array<Record<string, unknown>>>,
+      supabaseFetch("project_members", {
+        query: `user_id=eq.${encodeURIComponent(safeUid)}&select=project_id&limit=200`,
+      }) as Promise<Array<Record<string, unknown>>>
+    );
   }
-  for (const r of ownedProjRows ?? []) {
-    if (r.id) ids.add(String(r.id));
+
+  const results = await Promise.all(queries.map((q) => q.catch(() => [])));
+  for (const rows of results) {
+    for (const r of rows ?? []) {
+      const pid = r.project_id ?? r.id;
+      if (pid) ids.add(String(pid));
+    }
   }
   return ids;
 }

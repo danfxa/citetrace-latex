@@ -91,6 +91,12 @@ export interface EditorJumpLocation {
 
 export type RightPaneMode = "compiled" | "source" | "split";
 
+export interface AuthUser {
+  id: string;
+  email: string;
+  name: string;
+}
+
 export interface ProjectSummary {
   id: string;
   name: string;
@@ -99,6 +105,11 @@ export interface ProjectSummary {
   pdfCount: number;
   projectFolderPath?: string | null;
   pdfFolderPath?: string | null;
+  ownerName?: string;
+  isOwner?: boolean;
+  lastModifiedBy?: string;
+  archived?: boolean;
+  tags?: string[];
 }
 
 export interface PersistedWorkspaceState {

@@ -95,6 +95,41 @@ export function registerLatexLanguage(
       },
     });
 
+    // Crisp Overleaf-style Bright Code Editor theme (matches Overleaf's signature light code canvas)
+    monaco.editor.defineTheme("citetrace-overleaf-light", {
+      base: "vs",
+      inherit: true,
+      rules: [
+        { token: "comment", foreground: "6B7280", fontStyle: "italic" },
+        { token: "keyword", foreground: "1D4ED8" },
+        { token: "keyword.structure", foreground: "1E40AF", fontStyle: "bold" },
+        {
+          token: "keyword.environment",
+          foreground: "1D4ED8",
+          fontStyle: "bold",
+        },
+        { token: "keyword.cite", foreground: "B45309", fontStyle: "bold" },
+        {
+          token: "variable.citation",
+          foreground: "92400E",
+          fontStyle: "underline",
+        },
+        { token: "type.identifier", foreground: "0F766E" },
+        { token: "string.math", foreground: "0E7490" },
+        { token: "delimiter.curly", foreground: "475569" },
+      ],
+      colors: {
+        "editor.background": "#FFFFFF",
+        "editor.foreground": "#1E293B",
+        "editor.lineHighlightBackground": "#F1F5F9",
+        "editorGutter.background": "#F8FAFC",
+        "editorLineNumber.foreground": "#94A3B8",
+        "editorLineNumber.activeForeground": "#334155",
+        "editorCursor.foreground": "#1F8A4C",
+        "editor.selectionBackground": "#D1FAE5",
+      },
+    });
+
     // Eye-friendly Warm Ivory Paper theme (low-glare academic daylight)
     monaco.editor.defineTheme("citetrace-warm", {
       base: "vs",

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { mkdir, readFile, rm, writeFile } from "fs/promises";
 import path from "path";
+import { getSessionUserFromRequest } from "@/lib/authStore";
 import {
   ensureProjectOwnerMembership,
   getAuthorizedProjectIdsForUser,
@@ -43,6 +44,9 @@ function getStateFilePath(projectId: string): string {
 // ============================================================================
 
 function extractClientUserId(req: NextRequest): string | null {
+  const sessionUser = getSessionUserFromRequest(req);
+  if (sessionUser?.id) return sessionUser.id;
+
   const raw =
     req.headers.get("x-citetrace-user-id")?.trim() ||
     req.nextUrl.searchParams.get("userId")?.trim() ||
@@ -52,7 +56,8 @@ function extractClientUserId(req: NextRequest): string | null {
 }
 
 async function listSupabaseProjects(
-  clientUserId: string | null
+  clientUserId: string | null,
+  currentUserName?: string
 ): Promise<{ projects: ProjectSummary[]; authorizedIds: Set<string> }> {
   // Strict per-user isolation: without a userId, never expose any projects
   if (!clientUserId) {
@@ -68,13 +73,19 @@ async function listSupabaseProjects(
     .map((id) => `"${id.replace(/"/g, "")}"`)
     .join(",");
 
-  const [rows, fileRows] = await Promise.all([
+  const [rows, fileRows, memberRows, logRows] = await Promise.all([
     supabaseFetch("projects", {
-      query: `id=in.(${encodeURIComponent(idList)})&select=id,name,updated_at,main_document_file_id&order=updated_at.desc&limit=100`,
+      query: `id=in.(${encodeURIComponent(idList)})&select=id,name,owner_id,owner_name,updated_at,main_document_file_id&order=updated_at.desc&limit=150`,
     }) as Promise<Array<Record<string, unknown>>>,
     supabaseFetch("project_files", {
-      query: `project_id=in.(${encodeURIComponent(idList)})&select=project_id,kind&limit=2000`,
+      query: `project_id=in.(${encodeURIComponent(idList)})&select=project_id,kind&limit=2500`,
     }) as Promise<Array<Record<string, unknown>>>,
+    supabaseFetch("project_members", {
+      query: `project_id=in.(${encodeURIComponent(idList)})&select=project_id,role,joined_via_token,user_id&limit=1000`,
+    }).catch(() => []) as Promise<Array<Record<string, unknown>>>,
+    supabaseFetch("project_change_logs", {
+      query: `project_id=in.(${encodeURIComponent(idList)})&select=project_id,actor_name,created_at&order=created_at.desc&limit=300`,
+    }).catch(() => []) as Promise<Array<Record<string, unknown>>>,
   ]);
 
   const counts = new Map<string, { latex: number; pdf: number }>();
@@ -86,9 +97,40 @@ async function listSupabaseProjects(
     counts.set(pid, entry);
   }
 
+  const ownedProjectIds = new Set<string>();
+  const marker = `uid:${clientUserId}`;
+  for (const m of memberRows ?? []) {
+    const pid = String(m.project_id);
+    const role = String(m.role ?? "");
+    const tok = String(m.joined_via_token ?? "");
+    const uid = String(m.user_id ?? "");
+    if (role === "owner" && (uid === clientUserId || tok.includes(marker))) {
+      ownedProjectIds.add(pid);
+    }
+  }
+
+  const lastActorByProject = new Map<string, string>();
+  for (const l of logRows ?? []) {
+    const pid = String(l.project_id);
+    if (!lastActorByProject.has(pid) && l.actor_name) {
+      lastActorByProject.set(pid, String(l.actor_name));
+    }
+  }
+
   const projects = (rows ?? []).map((r) => {
     const id = String(r.id);
     const c = counts.get(id) ?? { latex: 0, pdf: 0 };
+    const isOwner =
+      String(r.owner_id ?? "") === clientUserId ||
+      id.startsWith(`proj_${clientUserId}_`) ||
+      ownedProjectIds.has(id);
+    const rawOwnerName = String(r.owner_name || "Pemilik Proyek");
+    const lastActor = lastActorByProject.get(id);
+    const lastModifiedBy =
+      lastActor && currentUserName && lastActor.toLowerCase() === currentUserName.toLowerCase()
+        ? "You"
+        : lastActor || (isOwner ? "You" : rawOwnerName);
+
     return {
       id,
       name: String(r.name || "Proyek Utama"),
@@ -97,6 +139,9 @@ async function listSupabaseProjects(
       pdfCount: c.pdf,
       projectFolderPath: null,
       pdfFolderPath: null,
+      ownerName: isOwner ? "You" : rawOwnerName,
+      isOwner,
+      lastModifiedBy,
     };
   });
 
@@ -198,9 +243,16 @@ async function loadSupabaseProjectState(
 async function saveSupabaseProjectState(
   projectId: string,
   projectName: string,
-  body: PersistedWorkspaceState
+  body: PersistedWorkspaceState,
+  ownerInfo?: { userId?: string | null; ownerName?: string }
 ): Promise<void> {
   const nowIso = new Date().toISOString();
+  const isUuid = Boolean(
+    ownerInfo?.userId &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+        ownerInfo.userId
+      )
+  );
 
   // 1. Upsert project metadata
   await supabaseFetch("projects", {
@@ -209,6 +261,8 @@ async function saveSupabaseProjectState(
     body: {
       id: projectId,
       name: projectName,
+      ...(isUuid ? { owner_id: ownerInfo!.userId } : {}),
+      ...(ownerInfo?.ownerName ? { owner_name: ownerInfo.ownerName } : {}),
       main_document_file_id: body.mainDocumentFileId ?? null,
       updated_at: nowIso,
     },
@@ -287,18 +341,47 @@ async function saveSupabaseProjectState(
 // Local Disk Fallback Helpers (for localhost development without Supabase)
 // ============================================================================
 
-async function loadProjectsIndex(): Promise<ProjectsIndex> {
+function getProjectsIndexFile(clientUserId: string | null): string {
+  if (!clientUserId) return INDEX_FILE;
+  const safeUid = sanitizeProjectId(clientUserId);
+  return path.join(DATA_DIR, "users", safeUid, "projects_index.json");
+}
+
+async function loadProjectsIndex(
+  clientUserId: string | null
+): Promise<ProjectsIndex> {
   await mkdir(DATA_DIR, { recursive: true });
   await mkdir(PROJECTS_DIR, { recursive: true });
 
+  const indexFile = getProjectsIndexFile(clientUserId);
+  await mkdir(path.dirname(indexFile), { recursive: true });
+
   try {
-    const raw = await readFile(INDEX_FILE, "utf-8");
+    const raw = await readFile(indexFile, "utf-8");
     const parsed = JSON.parse(raw) as ProjectsIndex;
-    if (Array.isArray(parsed.projects) && parsed.projects.length > 0) {
-      return parsed;
+    if (Array.isArray(parsed.projects)) {
+      return {
+        activeProjectId: parsed.activeProjectId ?? parsed.projects[0]?.id ?? "",
+        projects: parsed.projects.map((p) => ({
+          ...p,
+          ownerName: p.ownerName ?? "You",
+          isOwner: p.isOwner ?? true,
+          lastModifiedBy: p.lastModifiedBy ?? "You",
+        })),
+      };
     }
   } catch {
-    // Initialize index from existing default workspace if present
+    // Initialize index below
+  }
+
+  // Per-user local workspace starts clean (strictly isolated per account)
+  if (clientUserId) {
+    const emptyIndex: ProjectsIndex = {
+      activeProjectId: "",
+      projects: [],
+    };
+    await writeFile(indexFile, JSON.stringify(emptyIndex, null, 2), "utf-8");
+    return emptyIndex;
   }
 
   let latexCount = 2;
@@ -324,16 +407,23 @@ async function loadProjectsIndex(): Promise<ProjectsIndex> {
         updatedAt: new Date().toISOString(),
         latexCount,
         pdfCount,
+        ownerName: "You",
+        isOwner: true,
+        lastModifiedBy: "You",
       },
     ],
   };
-  await writeFile(INDEX_FILE, JSON.stringify(initial, null, 2), "utf-8");
+  await writeFile(indexFile, JSON.stringify(initial, null, 2), "utf-8");
   return initial;
 }
 
-async function saveProjectsIndex(index: ProjectsIndex): Promise<void> {
-  await mkdir(DATA_DIR, { recursive: true });
-  await writeFile(INDEX_FILE, JSON.stringify(index, null, 2), "utf-8");
+async function saveProjectsIndex(
+  index: ProjectsIndex,
+  clientUserId: string | null
+): Promise<void> {
+  const indexFile = getProjectsIndexFile(clientUserId);
+  await mkdir(path.dirname(indexFile), { recursive: true });
+  await writeFile(indexFile, JSON.stringify(index, null, 2), "utf-8");
 }
 
 // ============================================================================
@@ -342,12 +432,16 @@ async function saveProjectsIndex(index: ProjectsIndex): Promise<void> {
 
 export async function GET(req: NextRequest) {
   const requestedId = req.nextUrl.searchParams.get("projectId");
+  const sessionUser = getSessionUserFromRequest(req);
   const clientUserId = extractClientUserId(req);
 
   // 1. Cloud Mode: Supabase PostgreSQL (strictly isolated per user)
   if (isSupabaseEnabled()) {
     try {
-      const { projects, authorizedIds } = await listSupabaseProjects(clientUserId);
+      const { projects, authorizedIds } = await listSupabaseProjects(
+        clientUserId,
+        sessionUser?.name
+      );
       const personalDefaultId = clientUserId
         ? `proj_${clientUserId}_main`
         : "default";
@@ -405,21 +499,41 @@ export async function GET(req: NextRequest) {
     }
   }
 
-  // 2. Local Mode: .workspace_data/
+  // 2. Local Mode: .workspace_data/ (strictly isolated per logged-in user)
   await mkdir(PDF_DIR, { recursive: true });
-  const index = await loadProjectsIndex();
+  const index = await loadProjectsIndex(clientUserId);
 
+  const personalDefaultId = clientUserId
+    ? `proj_${sanitizeProjectId(clientUserId)}_main`
+    : "default";
+
+  // Check if requestedId belongs to this user's local index (or allow joining shared local projects)
   const targetId = sanitizeProjectId(
-    requestedId || index.activeProjectId || "default"
+    requestedId || index.activeProjectId || personalDefaultId
   );
 
-  if (requestedId && index.activeProjectId !== targetId) {
+  if (
+    requestedId &&
+    index.activeProjectId !== targetId &&
+    index.projects.some((p) => p.id === targetId)
+  ) {
     index.activeProjectId = targetId;
-    await saveProjectsIndex(index);
+    await saveProjectsIndex(index, clientUserId);
   }
 
   const stateFile = getStateFilePath(targetId);
   const projectMeta = index.projects.find((p) => p.id === targetId);
+
+  if (clientUserId && !projectMeta && !requestedId) {
+    return NextResponse.json({
+      initialized: false,
+      storageMode: "local",
+      projectId: personalDefaultId,
+      projectName: "Proyek Utama",
+      projects: index.projects,
+      state: null,
+    });
+  }
 
   try {
     const raw = await readFile(stateFile, "utf-8");
@@ -461,6 +575,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  const sessionUser = getSessionUserFromRequest(req);
   const clientUserId = extractClientUserId(req);
   const body = (await req.json()) as PersistedWorkspaceState & {
     action?: "create" | "rename" | "delete";
@@ -491,7 +606,10 @@ export async function POST(req: NextRequest) {
             updated_at: new Date().toISOString(),
           },
         });
-        const { projects } = await listSupabaseProjects(clientUserId);
+        const { projects } = await listSupabaseProjects(
+          clientUserId,
+          sessionUser?.name
+        );
         return NextResponse.json({ ok: true, projects });
       }
 
@@ -510,7 +628,10 @@ export async function POST(req: NextRequest) {
           method: "DELETE",
           query: `id=eq.${encodeURIComponent(safeId)}`,
         });
-        const { projects } = await listSupabaseProjects(clientUserId);
+        const { projects } = await listSupabaseProjects(
+          clientUserId,
+          sessionUser?.name
+        );
         return NextResponse.json({
           ok: true,
           activeProjectId:
@@ -530,17 +651,25 @@ export async function POST(req: NextRequest) {
           : defaultPersonalId;
       const targetId = sanitizeProjectId(rawProjectId);
       const projectName = body.projectName?.trim() || "Proyek Utama";
+      const resolvedOwnerName =
+        sessionUser?.name || body.ownerName?.trim() || "Pemilik Proyek";
 
-      await saveSupabaseProjectState(targetId, projectName, body);
+      await saveSupabaseProjectState(targetId, projectName, body, {
+        userId: clientUserId,
+        ownerName: resolvedOwnerName,
+      });
       if (clientUserId) {
         await ensureProjectOwnerMembership(
           targetId,
           clientUserId,
-          body.ownerName
+          resolvedOwnerName
         );
       }
 
-      const { projects } = await listSupabaseProjects(clientUserId);
+      const { projects } = await listSupabaseProjects(
+        clientUserId,
+        sessionUser?.name
+      );
 
       return NextResponse.json({
         ok: true,
@@ -561,32 +690,31 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  // 2. Local Mode: .workspace_data/
+  // 2. Local Mode: .workspace_data/ (strictly isolated per user)
   await mkdir(DATA_DIR, { recursive: true });
   await mkdir(PROJECTS_DIR, { recursive: true });
 
-  const index = await loadProjectsIndex();
+  const index = await loadProjectsIndex(clientUserId);
 
   if (body.action === "rename" && body.targetProjectId && body.newName) {
     const safeId = sanitizeProjectId(body.targetProjectId);
     const cleanedName = body.newName.trim();
     index.projects = index.projects.map((p) =>
       p.id === safeId
-        ? { ...p, name: cleanedName, updatedAt: new Date().toISOString() }
+        ? {
+            ...p,
+            name: cleanedName,
+            updatedAt: new Date().toISOString(),
+            lastModifiedBy: "You",
+          }
         : p
     );
-    await saveProjectsIndex(index);
+    await saveProjectsIndex(index, clientUserId);
     return NextResponse.json({ ok: true, projects: index.projects });
   }
 
   if (body.action === "delete" && body.targetProjectId) {
     const safeId = sanitizeProjectId(body.targetProjectId);
-    if (index.projects.length <= 1) {
-      return NextResponse.json(
-        { error: "Tidak dapat menghapus satu-satunya proyek yang tersisa." },
-        { status: 400 }
-      );
-    }
     index.projects = index.projects.filter((p) => p.id !== safeId);
     if (safeId !== "default") {
       await rm(path.join(PROJECTS_DIR, safeId), {
@@ -597,9 +725,9 @@ export async function POST(req: NextRequest) {
       await rm(LEGACY_DEFAULT_STATE_FILE, { force: true }).catch(() => {});
     }
     if (index.activeProjectId === safeId) {
-      index.activeProjectId = index.projects[0].id;
+      index.activeProjectId = index.projects[0]?.id ?? "";
     }
-    await saveProjectsIndex(index);
+    await saveProjectsIndex(index, clientUserId);
     return NextResponse.json({
       ok: true,
       activeProjectId: index.activeProjectId,
@@ -607,9 +735,14 @@ export async function POST(req: NextRequest) {
     });
   }
 
-  const targetId = sanitizeProjectId(
-    body.projectId || index.activeProjectId || "default"
-  );
+  const defaultPersonalId = clientUserId
+    ? `proj_${sanitizeProjectId(clientUserId)}_main`
+    : "default";
+  const rawProjectId =
+    body.projectId && (!clientUserId || body.projectId !== "default")
+      ? body.projectId
+      : index.activeProjectId || defaultPersonalId;
+  const targetId = sanitizeProjectId(rawProjectId);
   const stateFile = getStateFilePath(targetId);
   await mkdir(path.dirname(stateFile), { recursive: true });
 
@@ -639,6 +772,7 @@ export async function POST(req: NextRequest) {
 
   await writeFile(stateFile, JSON.stringify(sanitizedState), "utf-8");
 
+  const existingSummary = index.projects.find((p) => p.id === targetId);
   const summary: ProjectSummary = {
     id: targetId,
     name: projectName,
@@ -647,6 +781,9 @@ export async function POST(req: NextRequest) {
     pdfCount: sanitizedState.referencePdfs?.length ?? 0,
     projectFolderPath: sanitizedState.projectFolderPath ?? null,
     pdfFolderPath: sanitizedState.pdfFolderPath ?? null,
+    ownerName: existingSummary?.ownerName ?? "You",
+    isOwner: existingSummary?.isOwner ?? true,
+    lastModifiedBy: "You",
   };
 
   const existingIdx = index.projects.findIndex((p) => p.id === targetId);
@@ -656,7 +793,7 @@ export async function POST(req: NextRequest) {
     index.projects.unshift(summary);
   }
   index.activeProjectId = targetId;
-  await saveProjectsIndex(index);
+  await saveProjectsIndex(index, clientUserId);
 
   return NextResponse.json({
     ok: true,

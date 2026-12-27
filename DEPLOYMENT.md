@@ -1,12 +1,11 @@
-# Panduan Deployment Gratis CiteTrace LaTeX (Skala 100–200 Pengguna)
+# Panduan Deployment Gratis CiteTrace LaTeX di Vercel (Skala 100–200 Pengguna)
 
-Arsitektur 100% gratis ini memisahkan komponen aplikasi sesuai kekuatan *free tier* masing-masing layanan sehingga **tidak terbentur batas 1 GB** maupun **RAM Out-of-Memory**:
+Arsitektur 100% gratis ini memisahkan komponen aplikasi sesuai kekuatan *free tier* masing-masing layanan sehingga ringan, cepat, dan aman dari batas kuota build:
 
-1. **Frontend Next.js + API** → **Vercel (Hobby Free)** atau **Netlify (Free)** *(~30 MB build)*
-2. **Database & Auth (Kolaborator Token + Log Perubahan)** → **Supabase (Free — 500 MB PostgreSQL)**
-3. **Backend Python NLP (`all-MiniLM-L6-v2` + PyMuPDF)** → **Hugging Face Spaces (Free Docker — 16 GB RAM, 50 GB Disk)**
+1. **Frontend Next.js + API + Auth** → **Vercel (Hobby Free)** *(unlimited Git deploys, 100 GB bandwidth, Fluid Compute hingga 60 detik)*
+2. **Database & Auth (Proyek Pribadi, Kolaborator Token, Log Perubahan)** → **Supabase (Free — 500 MB PostgreSQL)**
+3. **AI Cek Sitasi Semantik** → **Google Gemini Embedding (`gemini-embedding-001`)** + ekstraksi PDF langsung di browser
 4. **Compiler LaTeX** → Fallback otomatis ke **YtoTech Cloud TeXLive** (sudah aktif di `compile/route.ts`)
-5. **Storage PDF (Opsional untuk 200 user)** → **Cloudflare R2 (Free — 10 GB, 0 egress)**
 
 ---
 
@@ -16,54 +15,31 @@ Arsitektur 100% gratis ini memisahkan komponen aplikasi sesuai kekuatan *free ti
 2. Buka menu **SQL Editor** → salin seluruh isi [`supabase/schema.sql`](supabase/schema.sql) → klik **Run**.
 3. Buka **Project Settings → API** dan catat:
    - `Project URL` → `NEXT_PUBLIC_SUPABASE_URL`
-   - `anon public key` → `NEXT_PUBLIC_SUPABASE_ANON_KEY`
-   - `service_role secret key` → `SUPABASE_SERVICE_ROLE_KEY`
+   - `Publishable / anon key` → `NEXT_PUBLIC_SUPABASE_ANON_KEY`
+   - `Secret / service_role key` → `SUPABASE_SERVICE_ROLE_KEY`
 
 ---
 
-## Langkah 2 — Deploy Backend Python NLP ke Hugging Face Spaces (Gratis, 16 GB RAM)
+## Langkah 2 — Siapkan API Key Google Gemini (Gratis)
 
-1. Buat Space baru di [huggingface.co/new-space](https://huggingface.co/new-space):
-   - **Space SDK**: `Docker` (pilih template **Blank**)
-   - **Hardware**: `CPU basic (2 vCPU · 16 GB RAM · Free)`
-2. Upload/push hanya isi folder `backend/`:
-   - `Dockerfile`
-   - `.dockerignore`
-   - `requirements.txt`
-   - `app/` *(total kode hanya ~76 KB — jangan upload `.venv/` atau `storage/references/`)*
-3. Tunggu build selesai (~3–5 menit, PyTorch CPU-only + model `all-MiniLM-L6-v2` otomatis terpasang di dalam image).
-4. Setelah status **Running**, cek endpoint kesehatan:
-   `https://<username>-<nama-space>.hf.space/health`
-5. Catat URL Space tersebut untuk `NLP_API_URL`.
+1. Buka [aistudio.google.com/apikey](https://aistudio.google.com/apikey) → klik **Create API Key**.
+2. Catat sebagai `GEMINI_API_KEY` (aplikasi menggunakan *2-stage hybrid reranking* agar sangat hemat kuota RPM & RPD gratis Gemini).
 
 ---
 
-## Langkah 3 — Deploy Frontend Next.js ke Vercel atau Netlify (Gratis)
+## Langkah 3 — Deploy ke Vercel (Gratis, Otomatis dari GitHub)
 
-1. Push repositori ke GitHub (pastikan `.gitignore` mengecualikan `node_modules/`, `.venv/`, `.workspace_data/`, `backend/storage/references/`).
-2. Impor repositori di **Vercel** atau **Netlify**:
+1. Push repositori ke GitHub (`main` branch).
+2. Buka [vercel.com](https://vercel.com) → **Add New Project** → pilih repo GitHub Anda (`danfxa/citetrace-latex`).
+3. Pada **Project Settings**:
    - **Root Directory**: `frontend`
-   - **Build Command**: `npm run build`
-3. Tambahkan **Environment Variables** (lihat [`frontend/.env.example`](frontend/.env.example)):
+   - **Framework Preset**: `Next.js`
+4. Tambahkan **Environment Variables** untuk Production & Preview:
    ```env
    NEXT_PUBLIC_APP_MODE=cloud
-   NLP_API_URL=https://<username>-<nama-space>.hf.space
-   NEXT_PUBLIC_NLP_API_URL=https://<username>-<nama-space>.hf.space
    NEXT_PUBLIC_SUPABASE_URL=https://<project-id>.supabase.co
-   NEXT_PUBLIC_SUPABASE_ANON_KEY=<anon-key>
-   SUPABASE_SERVICE_ROLE_KEY=<service-role-key>
+   NEXT_PUBLIC_SUPABASE_ANON_KEY=<publishable-atau-anon-key>
+   SUPABASE_SERVICE_ROLE_KEY=<secret-atau-service-role-key>
+   GEMINI_API_KEY=<google-ai-studio-api-key>
    ```
-4. Klik **Deploy**.
-
----
-
-## Fitur yang Sudah Siap Dipakai (Lokal maupun Cloud)
-
-- **Kolaborator via Kode Token** (tombol **Kolaborator** di top bar):
-  - Generate kode token acak (contoh: `CT-8F4K-92XA`) dengan pilihan peran (`Editor` / `Viewer`), masa berlaku (`24 jam / 7 hari / 30 hari`), dan batas jumlah pengguna (`1–200`).
-  - Kolaborator masuk lewat tab **Gabung dengan Kode Token** → otomatis tercatat di daftar anggota dan Log Perubahan.
-  - Pemilik proyek bisa menyalin token, mencabut (*revoke*) token kapan saja, dan mengubah/menghapus peran anggota.
-- **Log Perubahan & Pemulihan Versi** (tombol **Log Perubahan** di top bar):
-  - Mencatat revisi teks (dengan *compact unified diff* `+baris / -baris`), pembuatan/penghapusan file, kompilasi PDF, dan bergabungnya kolaborator.
-  - Dilengkapi filter kategori, pencarian penulis/file, tampilan diff warna hijau/merah, serta tombol **Pulihkan Versi Ini (Restore)**.
-  - Otomatis menyimpan ke **Supabase PostgreSQL** jika environment variables terpasang, atau ke penyimpanan lokal `.workspace_data/collab/` saat dijalankan di komputer Anda.
+5. Klik **Deploy**. Setiap kali Anda melakukan `git push origin main`, Vercel otomatis membangun dan menerbitkan versi terbaru ke URL produksi `https://<nama-proyek>.vercel.app`.

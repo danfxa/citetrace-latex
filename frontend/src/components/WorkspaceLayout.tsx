@@ -10,22 +10,31 @@ import React, {
 import {
   CheckCircle2,
   ChevronDown,
+  FileText,
   FolderOpen,
+  FolderTree,
   HardDrive,
+  HelpCircle,
   History,
+  LayoutGrid,
   Loader2,
+  LogOut,
   Moon,
   RefreshCw,
   RotateCcw,
+  Search,
   Sparkles,
   Sun,
-  Users,
+  UserPlus,
 } from "lucide-react";
 import FileExplorer, {
   SidebarSection,
 } from "@/components/Sidebar/FileExplorer";
 import { ScannedPdfResult } from "@/components/Sidebar/ScanFolderModal";
-import LatexEditor from "@/components/Editor/LatexEditor";
+import LatexEditor, {
+  EditorCommandRequest,
+  EditorCommandType,
+} from "@/components/Editor/LatexEditor";
 import PdfPane from "@/components/Viewer/PdfPane";
 import ProjectModal from "@/components/ProjectModal";
 import CollaborationModal from "@/components/CollaborationModal";
@@ -38,6 +47,7 @@ import {
 import { extractPdfSentencesFromUrl } from "@/lib/pdfClientExtractor";
 import { createZipBlob, ZipEntryInput } from "@/lib/zipBuilder";
 import {
+  AuthUser,
   ChangeLogAction,
   CitationOccurrence,
   CitationVerifyResponse,
@@ -168,13 +178,31 @@ const MIN_PANE_PCT: Record<PaneId, number> = {
   viewer: 22,
 };
 
-export default function WorkspaceLayout() {
+interface WorkspaceLayoutProps {
+  initialProjectId?: string | null;
+  authUser?: AuthUser | null;
+  onBackToDashboard?: () => void;
+  onLogout?: () => Promise<void> | void;
+  themeOverride?: ThemeMode;
+  onThemeChange?: (theme: ThemeMode) => void;
+}
+
+export default function WorkspaceLayout({
+  initialProjectId = null,
+  authUser = null,
+  onBackToDashboard,
+  onLogout,
+  themeOverride,
+  onThemeChange,
+}: WorkspaceLayoutProps = {}) {
   const [isHydrated, setIsHydrated] = useState(false);
   const [isSavingState, setIsSavingState] = useState(false);
   const isSwitchingProjectRef = useRef(false);
   const dirtyLatexFileIdsRef = useRef<Set<string>>(new Set());
 
-  const [activeProjectId, setActiveProjectId] = useState<string>("default");
+  const [activeProjectId, setActiveProjectId] = useState<string>(
+    initialProjectId || "default"
+  );
   const [activeProjectName, setActiveProjectName] =
     useState<string>("Proyek Utama");
   const [projectFolderPath, setProjectFolderPath] = useState<string | null>(
@@ -187,12 +215,18 @@ export default function WorkspaceLayout() {
   const [isProjectModalOpen, setIsProjectModalOpen] = useState(false);
   const [isCollabModalOpen, setIsCollabModalOpen] = useState(false);
   const [isChangeLogModalOpen, setIsChangeLogModalOpen] = useState(false);
-  const [currentUserName, setCurrentUserName] = useState<string>("Penulis Utama");
-  const clientUserIdRef = useRef<string>("");
+  const [currentUserName, setCurrentUserName] = useState<string>(
+    authUser?.name || "Penulis Utama"
+  );
+  const clientUserIdRef = useRef<string>(authUser?.id || "");
   const lastLoggedContentRef = useRef<Map<string, string>>(new Map());
   const lastEditLogTimeRef = useRef<number>(0);
 
   const getOrCreateClientUserId = useCallback((): string => {
+    if (authUser?.id) {
+      clientUserIdRef.current = authUser.id;
+      return authUser.id;
+    }
     if (clientUserIdRef.current) return clientUserIdRef.current;
     try {
       const existing = window.localStorage.getItem("citetrace_user_id");
@@ -211,7 +245,7 @@ export default function WorkspaceLayout() {
     } catch {
       return "usr_session_fallback";
     }
-  }, []);
+  }, [authUser?.id]);
 
   const getWorkspaceHeaders = useCallback(
     (includeJson = false): Record<string, string> => ({
@@ -222,6 +256,10 @@ export default function WorkspaceLayout() {
   );
 
   useEffect(() => {
+    if (authUser?.name) {
+      setCurrentUserName(authUser.name);
+      return;
+    }
     try {
       const savedName = window.localStorage.getItem("citetrace_user_name");
       if (savedName && savedName.trim()) {
@@ -230,7 +268,7 @@ export default function WorkspaceLayout() {
     } catch {
       // Ignore storage access errors
     }
-  }, []);
+  }, [authUser?.name]);
 
   const handleChangeUserName = useCallback((name: string) => {
     setCurrentUserName(name);
@@ -273,7 +311,10 @@ export default function WorkspaceLayout() {
     [activeProjectId, currentUserName]
   );
 
-  const [theme, setTheme] = useState<ThemeMode>("warm-light");
+  const [theme, setTheme] = useState<ThemeMode>(themeOverride ?? "warm-light");
+  useEffect(() => {
+    if (themeOverride) setTheme(themeOverride);
+  }, [themeOverride]);
   const [paneOrder, setPaneOrder] = useState<PaneId[]>(DEFAULT_PANE_ORDER);
   const [paneWidths, setPaneWidths] =
     useState<Record<PaneId, number>>(DEFAULT_PANE_WIDTHS);
@@ -288,6 +329,36 @@ export default function WorkspaceLayout() {
 
   const [sidebarSection, setSidebarSection] =
     useState<SidebarSection>("latex");
+  const [sidebarVisible, setSidebarVisible] = useState<boolean>(true);
+  const [editorPaperMode, setEditorPaperMode] = useState<"light" | "dark">(
+    "light"
+  );
+  const [activeCursorLine, setActiveCursorLine] = useState<number>(1);
+  const [editorCommand, setEditorCommand] =
+    useState<EditorCommandRequest | null>(null);
+  const [openTopMenu, setOpenTopMenu] = useState<
+    "file" | "edit" | "insert" | "view" | "format" | "help" | "layout" | null
+  >(null);
+  const topMenuBarRef = useRef<HTMLDivElement>(null);
+
+  const dispatchEditorCommand = useCallback((type: EditorCommandType) => {
+    setOpenTopMenu(null);
+    setEditorCommand({ type, timestamp: Date.now() });
+  }, []);
+
+  useEffect(() => {
+    if (!openTopMenu) return;
+    const onOutside = (e: MouseEvent) => {
+      if (
+        topMenuBarRef.current &&
+        !topMenuBarRef.current.contains(e.target as Node)
+      ) {
+        setOpenTopMenu(null);
+      }
+    };
+    document.addEventListener("mousedown", onOutside);
+    return () => document.removeEventListener("mousedown", onOutside);
+  }, [openTopMenu]);
 
   const [openTabIds, setOpenTabIds] = useState<string[]>([
     "file-main-tex",
@@ -360,7 +431,7 @@ export default function WorkspaceLayout() {
         setLastActiveTexId(st.lastActiveTexId ?? "");
         setMainDocumentFileId(st.mainDocumentFileId ?? "file-main-tex");
         setSelectedPdfId(st.selectedPdfId ?? null);
-        if (st.theme) setTheme(st.theme);
+        if (st.theme && !themeOverride) setTheme(st.theme);
         if (st.paneOrder && st.paneOrder.length === 3) {
           setPaneOrder(st.paneOrder);
         }
@@ -389,17 +460,19 @@ export default function WorkspaceLayout() {
     let cancelled = false;
     (async () => {
       try {
-        let initialProjectId: string | null = null;
-        try {
-          const urlParams = new URLSearchParams(window.location.search);
-          initialProjectId =
-            urlParams.get("project") ||
-            window.localStorage.getItem("citetrace_active_project_id");
-        } catch {
-          // Ignore
+        let targetProjectId: string | null = initialProjectId;
+        if (!targetProjectId) {
+          try {
+            const urlParams = new URLSearchParams(window.location.search);
+            targetProjectId =
+              urlParams.get("project") ||
+              window.localStorage.getItem("citetrace_active_project_id");
+          } catch {
+            // Ignore
+          }
         }
-        const query = initialProjectId
-          ? `?projectId=${encodeURIComponent(initialProjectId)}`
+        const query = targetProjectId
+          ? `?projectId=${encodeURIComponent(targetProjectId)}`
           : "";
         const res = await fetch(`/api/workspace${query}`, {
           cache: "no-store",
@@ -415,7 +488,7 @@ export default function WorkspaceLayout() {
           };
           if (!cancelled) {
             applyLoadedWorkspace(
-              data.projectId || "default",
+              data.projectId || targetProjectId || "default",
               data.projectName || "Proyek Utama",
               data.projects ?? [],
               data.initialized ? data.state : null
@@ -432,7 +505,7 @@ export default function WorkspaceLayout() {
     return () => {
       cancelled = true;
     };
-  }, [applyLoadedWorkspace]);
+  }, [applyLoadedWorkspace, getWorkspaceHeaders, initialProjectId]);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -2729,6 +2802,18 @@ export default function WorkspaceLayout() {
           pdfFolderPath={pdfFolderPath}
           onRescanPdfFolder={handleRescanPdfFolder}
           activeFileId={activeEditorFile?.id ?? ""}
+          activeEditorFile={activeEditorFile}
+          activeCursorLine={activeCursorLine}
+          onJumpToOutlineLine={(fileId, lineNumber) => {
+            const targetFile = latexFiles.find((f) => f.id === fileId);
+            if (targetFile) activateLatexTab(targetFile);
+            setTargetNavigation({
+              fileId,
+              lineNumber,
+              timestamp: Date.now(),
+            });
+          }}
+          onCloseSidebar={() => setSidebarVisible(false)}
           activeCompileTexId={compileTargetFile?.id ?? null}
           mainDocumentFileId={mainDocumentFile?.id ?? null}
           onSetMainDocument={handleSetMainDocument}
@@ -2775,8 +2860,11 @@ export default function WorkspaceLayout() {
           openTabs={openTabs}
           bibEntries={bibEntries}
           theme={theme}
+          editorPaperMode={editorPaperMode}
           targetNavigation={targetNavigation}
           onClearTargetNavigation={() => setTargetNavigation(null)}
+          editorCommand={editorCommand}
+          onCursorLineChange={setActiveCursorLine}
           mainDocumentFileId={mainDocumentFile?.id ?? null}
           isVerifying={isVerifying}
           canMoveLeft={canMoveLeft}
@@ -2828,27 +2916,396 @@ export default function WorkspaceLayout() {
     );
   };
 
+  const visiblePaneOrder = useMemo(
+    () =>
+      sidebarVisible ? paneOrder : paneOrder.filter((id) => id !== "sidebar"),
+    [paneOrder, sidebarVisible]
+  );
+
+  const visiblePaneTotalWidth = useMemo(
+    () =>
+      visiblePaneOrder.reduce((acc, id) => acc + (paneWidths[id] ?? 33), 0) ||
+      100,
+    [visiblePaneOrder, paneWidths]
+  );
+
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-app text-main">
-      {/* Global Top Navigation Bar */}
-      <header className="flex h-12 shrink-0 items-center justify-between border-b border-subtle bg-panel px-4">
-        <div className="flex items-center gap-2.5">
-          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-accent text-white shadow-sm">
-            <Sparkles className="w-4 h-4" />
-          </div>
-          <span className="text-sm font-bold tracking-tight text-main">
-            CiteTrace <span className="text-accent font-semibold">LaTeX</span>
-          </span>
+      {/* Overleaf-Style Global Top Bar */}
+      <header
+        ref={topMenuBarRef}
+        className="relative z-30 flex h-11 shrink-0 items-center justify-between border-b border-subtle bg-app px-2.5 gap-2 select-none"
+      >
+        {/* LEFT: Logo (returns to All projects) + File / Edit / Insert / View / Format / Help */}
+        <div className="flex items-center gap-1 min-w-0">
+          {onBackToDashboard ? (
+            <button
+              type="button"
+              onClick={onBackToDashboard}
+              title="CiteTrace LaTeX — Kembali ke All projects"
+              className="group mr-1.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-accent text-white shadow-xs hover:brightness-110 transition"
+            >
+              <Sparkles className="w-4 h-4" />
+            </button>
+          ) : (
+            <div className="mr-1.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-accent text-white shadow-xs">
+              <Sparkles className="w-4 h-4" />
+            </div>
+          )}
 
+          {/* Menu Bar */}
+          <nav className="hidden md:flex items-center gap-0.5 text-[12.5px] font-medium text-secondary">
+            {/* FILE */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() =>
+                  setOpenTopMenu((p) => (p === "file" ? null : "file"))
+                }
+                className={`rounded px-2 py-1 transition ${
+                  openTopMenu === "file"
+                    ? "bg-hover text-main"
+                    : "hover:bg-hover hover:text-main"
+                }`}
+              >
+                File
+              </button>
+              {openTopMenu === "file" && (
+                <div className="absolute left-0 top-full mt-1 w-52 rounded-lg border border-subtle bg-panel p-1 shadow-xl z-50 text-xs text-main">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenTopMenu(null);
+                      handleQuickCreateUntitledTex();
+                    }}
+                    className="w-full rounded px-2.5 py-1.5 text-left hover:bg-hover"
+                  >
+                    New .tex File
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenTopMenu(null);
+                      setIsProjectModalOpen(true);
+                    }}
+                    className="w-full rounded px-2.5 py-1.5 text-left hover:bg-hover"
+                  >
+                    Open / Switch Project...
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenTopMenu(null);
+                      handleExportProjectJson();
+                    }}
+                    className="w-full rounded px-2.5 py-1.5 text-left hover:bg-hover"
+                  >
+                    Download Backup (.zip)
+                  </button>
+                  {onBackToDashboard && (
+                    <>
+                      <div className="my-1 border-t border-subtle" />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpenTopMenu(null);
+                          onBackToDashboard();
+                        }}
+                        className="w-full rounded px-2.5 py-1.5 text-left text-[#27b863] font-semibold hover:bg-hover"
+                      >
+                        Back to All projects
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* EDIT */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() =>
+                  setOpenTopMenu((p) => (p === "edit" ? null : "edit"))
+                }
+                className={`rounded px-2 py-1 transition ${
+                  openTopMenu === "edit"
+                    ? "bg-hover text-main"
+                    : "hover:bg-hover hover:text-main"
+                }`}
+              >
+                Edit
+              </button>
+              {openTopMenu === "edit" && (
+                <div className="absolute left-0 top-full mt-1 w-48 rounded-lg border border-subtle bg-panel p-1 shadow-xl z-50 text-xs text-main">
+                  <button
+                    type="button"
+                    onClick={() => dispatchEditorCommand("undo")}
+                    className="w-full rounded px-2.5 py-1.5 text-left hover:bg-hover"
+                  >
+                    Undo
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => dispatchEditorCommand("redo")}
+                    className="w-full rounded px-2.5 py-1.5 text-left hover:bg-hover"
+                  >
+                    Redo
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => dispatchEditorCommand("find")}
+                    className="w-full rounded px-2.5 py-1.5 text-left hover:bg-hover"
+                  >
+                    Find &amp; Replace (Ctrl+F)
+                  </button>
+                  <div className="my-1 border-t border-subtle" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenTopMenu(null);
+                      runAutoMatchBib(true);
+                    }}
+                    className="w-full rounded px-2.5 py-1.5 text-left hover:bg-hover"
+                  >
+                    Auto-match PDF ke .bib
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* INSERT */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() =>
+                  setOpenTopMenu((p) => (p === "insert" ? null : "insert"))
+                }
+                className={`rounded px-2 py-1 transition ${
+                  openTopMenu === "insert"
+                    ? "bg-hover text-main"
+                    : "hover:bg-hover hover:text-main"
+                }`}
+              >
+                Insert
+              </button>
+              {openTopMenu === "insert" && (
+                <div className="absolute left-0 top-full mt-1 w-48 rounded-lg border border-subtle bg-panel p-1 shadow-xl z-50 text-xs text-main">
+                  {(
+                    [
+                      ["cite", "Citation (\\cite{})"],
+                      ["section", "Section"],
+                      ["subsection", "Subsection"],
+                      ["figure", "Figure Environment"],
+                      ["table", "Table Environment"],
+                      ["equation", "Equation Block"],
+                    ] as const
+                  ).map(([cmd, label]) => (
+                    <button
+                      key={cmd}
+                      type="button"
+                      onClick={() => dispatchEditorCommand(cmd)}
+                      className="w-full rounded px-2.5 py-1.5 text-left hover:bg-hover"
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* VIEW */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() =>
+                  setOpenTopMenu((p) => (p === "view" ? null : "view"))
+                }
+                className={`rounded px-2 py-1 transition ${
+                  openTopMenu === "view"
+                    ? "bg-hover text-main"
+                    : "hover:bg-hover hover:text-main"
+                }`}
+              >
+                View
+              </button>
+              {openTopMenu === "view" && (
+                <div className="absolute left-0 top-full mt-1 w-52 rounded-lg border border-subtle bg-panel p-1 shadow-xl z-50 text-xs text-main">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSidebarVisible((v) => !v);
+                      setOpenTopMenu(null);
+                    }}
+                    className="w-full rounded px-2.5 py-1.5 text-left hover:bg-hover"
+                  >
+                    {sidebarVisible ? "Sembunyikan File tree" : "Tampilkan File tree"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRightPaneMode("compiled");
+                      setOpenTopMenu(null);
+                    }}
+                    className="w-full rounded px-2.5 py-1.5 text-left hover:bg-hover"
+                  >
+                    Compiled PDF Only
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRightPaneMode("source");
+                      setOpenTopMenu(null);
+                    }}
+                    className="w-full rounded px-2.5 py-1.5 text-left hover:bg-hover"
+                  >
+                    Source PDF (AI Cek)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRightPaneMode("split");
+                      setOpenTopMenu(null);
+                    }}
+                    className="w-full rounded px-2.5 py-1.5 text-left hover:bg-hover"
+                  >
+                    Split PDF View
+                  </button>
+                  <div className="my-1 border-t border-subtle" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditorPaperMode((m) =>
+                        m === "light" ? "dark" : "light"
+                      );
+                      setOpenTopMenu(null);
+                    }}
+                    className="w-full rounded px-2.5 py-1.5 text-left hover:bg-hover"
+                  >
+                    Kertas Kode: {editorPaperMode === "light" ? "Gelap" : "Terang"}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* FORMAT */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() =>
+                  setOpenTopMenu((p) => (p === "format" ? null : "format"))
+                }
+                className={`rounded px-2 py-1 transition ${
+                  openTopMenu === "format"
+                    ? "bg-hover text-main"
+                    : "hover:bg-hover hover:text-main"
+                }`}
+              >
+                Format
+              </button>
+              {openTopMenu === "format" && (
+                <div className="absolute left-0 top-full mt-1 w-48 rounded-lg border border-subtle bg-panel p-1 shadow-xl z-50 text-xs text-main">
+                  <button
+                    type="button"
+                    onClick={() => dispatchEditorCommand("bold")}
+                    className="w-full rounded px-2.5 py-1.5 text-left hover:bg-hover"
+                  >
+                    Bold (\\textbf)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => dispatchEditorCommand("italic")}
+                    className="w-full rounded px-2.5 py-1.5 text-left hover:bg-hover"
+                  >
+                    Italic (\\textit)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => dispatchEditorCommand("math")}
+                    className="w-full rounded px-2.5 py-1.5 text-left hover:bg-hover"
+                  >
+                    Inline Math ($...$)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => dispatchEditorCommand("itemize")}
+                    className="w-full rounded px-2.5 py-1.5 text-left hover:bg-hover"
+                  >
+                    Bulleted List
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* HELP */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() =>
+                  setOpenTopMenu((p) => (p === "help" ? null : "help"))
+                }
+                className={`rounded px-2 py-1 transition ${
+                  openTopMenu === "help"
+                    ? "bg-hover text-main"
+                    : "hover:bg-hover hover:text-main"
+                }`}
+              >
+                Help
+              </button>
+              {openTopMenu === "help" && (
+                <div className="absolute left-0 top-full mt-1 w-72 rounded-lg border border-subtle bg-panel p-3 shadow-xl z-50 text-xs text-secondary space-y-2">
+                  <div className="font-bold text-main">
+                    Pintasan CiteTrace LaTeX
+                  </div>
+                  <ul className="space-y-1 text-[11px]">
+                    <li>
+                      • Klik logo hijau di kiri atas untuk kembali ke{" "}
+                      <strong className="text-main">All projects</strong>.
+                    </li>
+                    <li>
+                      • Letakkan kursor di dekat{" "}
+                      <code className="text-cite">\cite&#123;...&#125;</code>{" "}
+                      atau tekan <code className="text-main">Ctrl+Shift+V</code>{" "}
+                      untuk <strong className="text-main">AI Cek</strong>.
+                    </li>
+                    <li>
+                      • Gunakan ikon PDF di bilah kiri untuk mengunggah PDF
+                      referensi &amp; melacak sitasi.
+                    </li>
+                  </ul>
+                </div>
+              )}
+            </div>
+          </nav>
+        </div>
+
+        {/* CENTER: Project Title Dropdown + Subtle Sync Indicator */}
+        <div className="flex items-center justify-center gap-2 min-w-0">
           <button
             type="button"
             onClick={() => setIsProjectModalOpen(true)}
-            className="ml-1 inline-flex items-center gap-1.5 rounded-lg border border-subtle bg-surface px-2.5 py-1 text-xs font-semibold text-main shadow-2xs hover:border-accent/50 hover:bg-hover transition"
+            title="Klik untuk mengganti, membuat, atau mengelola proyek"
+            className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[13px] font-semibold text-main hover:bg-hover transition min-w-0"
           >
-            <FolderOpen className="w-3.5 h-3.5 text-accent" />
-            <span className="max-w-[180px] truncate">{activeProjectName}</span>
-            <ChevronDown className="w-3 h-3 text-muted" />
+            <span className="max-w-[240px] sm:max-w-[320px] truncate">
+              {activeProjectName}
+            </span>
+            <ChevronDown className="w-3.5 h-3.5 text-secondary shrink-0" />
           </button>
+
+          {isSavingState ? (
+            <Loader2
+              className="w-3.5 h-3.5 animate-spin text-accent shrink-0"
+              aria-label="Menyimpan otomatis"
+            />
+          ) : (
+            <span
+              title="Tersimpan otomatis"
+              className="hidden sm:inline-flex items-center text-accent/80 shrink-0"
+            >
+              <CheckCircle2 className="w-3.5 h-3.5" />
+            </span>
+          )}
 
           {projectFolderPath && (
             <div
@@ -2857,129 +3314,291 @@ export default function WorkspaceLayout() {
                   ? `\nSinkron terakhir: ${lastDiskSyncTime.toLocaleTimeString()}`
                   : ""
               }`}
-              className="hidden lg:inline-flex items-center gap-1.5 rounded-md bg-emerald-500/10 border border-emerald-500/30 px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400"
+              className="hidden xl:inline-flex items-center gap-1 rounded bg-emerald-500/10 border border-emerald-500/30 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-400"
             >
-              <HardDrive className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-              <span className="max-w-[150px] truncate font-mono text-[10.5px]">
-                {projectFolderPath.split("/").pop()}
-              </span>
+              <HardDrive className="w-3 h-3 text-emerald-400 shrink-0" />
               {isDiskSyncing ? (
-                <RefreshCw className="w-3 h-3 animate-spin text-emerald-500 ml-0.5" />
+                <RefreshCw className="w-2.5 h-2.5 animate-spin" />
               ) : (
-                <span className="text-[10px] text-emerald-500/90 font-medium">
-                  ● Sinkron Disk
+                <span className="max-w-[110px] truncate font-mono">
+                  {projectFolderPath.split("/").pop()}
                 </span>
               )}
             </div>
           )}
         </div>
 
-        <div className="flex items-center gap-2 text-xs">
-          <span className="hidden sm:inline-flex items-center gap-1 text-[11px] text-muted mr-1">
-            {isSavingState ? (
-              <>
-                <Loader2 className="w-3 h-3 animate-spin text-accent" />
-                Menyimpan...
-              </>
-            ) : (
-              <>
-                <CheckCircle2 className="w-3.5 h-3.5 text-accent" />
-                Tersimpan otomatis
-              </>
-            )}
-          </span>
-
-          <button
-            type="button"
-            onClick={() => setIsCollabModalOpen(true)}
-            title="Undang kolaborator dengan kode token atau gabung proyek"
-            className="inline-flex items-center gap-1 rounded-md border border-subtle bg-surface px-2.5 py-1 text-[11px] font-medium text-main hover:border-accent/50 hover:bg-hover transition"
-          >
-            <Users className="w-3.5 h-3.5 text-accent" />
-            <span className="hidden md:inline">Kolaborator</span>
-          </button>
-
+        {/* RIGHT: History | Layout | Share (Green Pill) */}
+        <div className="flex items-center gap-1.5 text-xs shrink-0">
           <button
             type="button"
             onClick={() => setIsChangeLogModalOpen(true)}
             title="Lihat riwayat perubahan dan pulihkan versi sebelumnya"
-            className="inline-flex items-center gap-1 rounded-md border border-subtle bg-surface px-2.5 py-1 text-[11px] font-medium text-main hover:border-accent/50 hover:bg-hover transition"
+            className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[12.5px] font-medium text-secondary hover:bg-hover hover:text-main transition"
           >
-            <History className="w-3.5 h-3.5 text-cite" />
-            <span className="hidden md:inline">Log Perubahan</span>
+            <History className="w-4 h-4" />
+            <span className="hidden sm:inline">History</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => setIsProjectModalOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-md bg-accent px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-accent-hover transition"
-          >
-            <FolderOpen className="w-3 h-3" />
-            <span>Open Project</span>
-          </button>
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() =>
+                setOpenTopMenu((p) => (p === "layout" ? null : "layout"))
+              }
+              title="Atur tata letak panel & tema"
+              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[12.5px] font-medium transition ${
+                openTopMenu === "layout"
+                  ? "bg-hover text-main"
+                  : "text-secondary hover:bg-hover hover:text-main"
+              }`}
+            >
+              <LayoutGrid className="w-4 h-4" />
+              <span className="hidden sm:inline">Layout</span>
+            </button>
 
-          <button
-            type="button"
-            onClick={resetLayout}
-            title="Kembalikan posisi dan lebar panel ke awal"
-            className="inline-flex items-center gap-1 rounded-md border border-subtle bg-surface px-2.5 py-1 text-[11px] font-medium text-secondary hover:bg-hover hover:text-main transition"
-          >
-            <RotateCcw className="w-3 h-3" />
-            <span className="hidden md:inline">Reset Panel</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() =>
-              setTheme((prev) =>
-                prev === "warm-light" ? "soft-dark" : "warm-light"
-              )
-            }
-            className="inline-flex items-center gap-1.5 rounded-md border border-subtle bg-surface px-2.5 py-1 text-[11px] font-medium text-main hover:bg-hover transition"
-          >
-            {theme === "warm-light" ? (
-              <>
-                <Moon className="w-3.5 h-3.5 text-accent" />
-                <span className="hidden sm:inline">Soft Dark</span>
-              </>
-            ) : (
-              <>
-                <Sun className="w-3.5 h-3.5 text-cite" />
-                <span className="hidden sm:inline">Warm Paper</span>
-              </>
+            {openTopMenu === "layout" && (
+              <div className="absolute right-0 top-full mt-1 w-56 rounded-lg border border-subtle bg-panel p-1.5 shadow-xl z-50 text-xs text-main space-y-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSidebarVisible((v) => !v);
+                    setOpenTopMenu(null);
+                  }}
+                  className="w-full flex items-center justify-between rounded px-2.5 py-1.5 hover:bg-hover"
+                >
+                  <span>Panel File tree</span>
+                  <span className="text-[10px] text-[#27b863] font-semibold">
+                    {sidebarVisible ? "Tampil" : "Sembunyi"}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditorPaperMode((m) =>
+                      m === "light" ? "dark" : "light"
+                    );
+                    setOpenTopMenu(null);
+                  }}
+                  className="w-full flex items-center justify-between rounded px-2.5 py-1.5 hover:bg-hover"
+                >
+                  <span>Kertas Editor Kode</span>
+                  <span className="text-[10px] text-secondary font-semibold">
+                    {editorPaperMode === "light" ? "Terang" : "Gelap"}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next: ThemeMode =
+                      theme === "warm-light" ? "soft-dark" : "warm-light";
+                    setTheme(next);
+                    onThemeChange?.(next);
+                    setOpenTopMenu(null);
+                  }}
+                  className="w-full flex items-center justify-between rounded px-2.5 py-1.5 hover:bg-hover"
+                >
+                  <span>Tema Aplikasi</span>
+                  <span className="text-[10px] text-secondary font-semibold">
+                    {theme === "soft-dark" ? "Dark" : "Light"}
+                  </span>
+                </button>
+                <div className="my-1 border-t border-subtle" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSidebarVisible(true);
+                    resetLayout();
+                    setOpenTopMenu(null);
+                  }}
+                  className="w-full flex items-center gap-2 rounded px-2.5 py-1.5 text-secondary hover:bg-hover hover:text-main"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Reset Panel Default</span>
+                </button>
+              </div>
             )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setIsCollabModalOpen(true)}
+            title="Bagikan proyek & undang kolaborator dengan kode token"
+            className="ml-0.5 inline-flex items-center gap-1.5 rounded-md bg-[#1f8a4c] hover:bg-[#19733f] px-3 py-1.5 text-[12.5px] font-semibold text-white shadow-xs transition"
+          >
+            <UserPlus className="w-3.5 h-3.5" />
+            <span>Share</span>
           </button>
         </div>
       </header>
 
-      {/* Main Resizable & Reorderable 3-Pane Split Workspace */}
-      <main
-        ref={workspaceRowRef}
-        className={`flex flex-1 min-h-0 w-full overflow-hidden ${
-          isResizingPanes ? "select-none cursor-col-resize" : ""
-        }`}
-      >
-        {paneOrder.map((paneId, idx) => (
-          <React.Fragment key={paneId}>
-            <div
-              style={{ width: `${paneWidths[paneId]}%` }}
-              className="h-full min-h-0 min-w-0 overflow-hidden flex flex-col"
+      {/* Main Body: Left Vertical Icon Rail + Resizable 3-Pane Split Workspace */}
+      <div className="flex flex-1 min-h-0 w-full overflow-hidden">
+        {/* Overleaf-style Left Vertical Activity Rail */}
+        <aside className="flex w-11 shrink-0 flex-col items-center justify-between border-r border-subtle bg-app py-2 select-none">
+          <div className="flex flex-col items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                if (sidebarVisible && sidebarSection === "latex") {
+                  setSidebarVisible(false);
+                } else {
+                  setSidebarSection("latex");
+                  setSidebarVisible(true);
+                }
+              }}
+              title="File tree & File outline"
+              className={`flex h-8 w-8 items-center justify-center rounded-md transition ${
+                sidebarVisible && sidebarSection === "latex"
+                  ? "bg-[#1e7a44] text-white shadow-2xs"
+                  : "text-secondary hover:bg-hover hover:text-main"
+              }`}
             >
-              {renderPaneById(paneId, idx)}
-            </div>
+              <FolderTree className="w-4 h-4" />
+            </button>
 
-            {idx < paneOrder.length - 1 && (
-              <div
-                onMouseDown={(e) => startPaneResize(idx, e)}
-                title="Tarik kiri/kanan untuk mengatur lebar panel"
-                className="group relative flex w-1.5 shrink-0 cursor-col-resize items-center justify-center bg-panel border-x border-subtle hover:bg-accent/25 active:bg-accent/40 transition-colors"
+            <button
+              type="button"
+              onClick={() => dispatchEditorCommand("find")}
+              title="Cari di dalam file aktif (Ctrl+F)"
+              className="flex h-8 w-8 items-center justify-center rounded-md text-secondary hover:bg-hover hover:text-main transition"
+            >
+              <Search className="w-4 h-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (sidebarVisible && sidebarSection === "pdf") {
+                  setSidebarVisible(false);
+                } else {
+                  setSidebarSection("pdf");
+                  setSidebarVisible(true);
+                }
+              }}
+              title={`Referensi PDF & Citation Tracker (${referencePdfs.length})`}
+              className={`relative flex h-8 w-8 items-center justify-center rounded-md transition ${
+                sidebarVisible && sidebarSection === "pdf"
+                  ? "bg-[#1e7a44] text-white shadow-2xs"
+                  : "text-secondary hover:bg-hover hover:text-main"
+              }`}
+            >
+              <FileText className="w-4 h-4" />
+              {referencePdfs.length > 0 && (
+                <span className="absolute -top-0.5 -right-0.5 flex h-3.5 min-w-[14px] items-center justify-center rounded-full bg-cite px-0.5 text-[9px] font-bold text-white">
+                  {referencePdfs.length}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setRightPaneMode((prev) =>
+                  prev === "compiled" ? "split" : "compiled"
+                )
+              }
+              title="Toggle AI Source PDF Split View"
+              className={`flex h-8 w-8 items-center justify-center rounded-md transition ${
+                rightPaneMode !== "compiled"
+                  ? "bg-[#239b56]/20 text-[#27b863]"
+                  : "text-secondary hover:bg-hover hover:text-main"
+              }`}
+            >
+              <Sparkles className="w-4 h-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setIsProjectModalOpen(true)}
+              title="Buka / Kelola Proyek"
+              className="flex h-8 w-8 items-center justify-center rounded-md text-secondary hover:bg-hover hover:text-main transition"
+            >
+              <FolderOpen className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="flex flex-col items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                const next: ThemeMode =
+                  theme === "warm-light" ? "soft-dark" : "warm-light";
+                setTheme(next);
+                onThemeChange?.(next);
+              }}
+              title={
+                theme === "soft-dark"
+                  ? "Ganti ke Mode Terang"
+                  : "Ganti ke Mode Gelap"
+              }
+              className="flex h-8 w-8 items-center justify-center rounded-md text-secondary hover:bg-hover hover:text-main transition"
+            >
+              {theme === "soft-dark" ? (
+                <Sun className="w-4 h-4" />
+              ) : (
+                <Moon className="w-4 h-4" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setOpenTopMenu((p) => (p === "help" ? null : "help"))
+              }
+              title="Bantuan & Pintasan"
+              className="flex h-8 w-8 items-center justify-center rounded-md text-secondary hover:bg-hover hover:text-main transition"
+            >
+              <HelpCircle className="w-4 h-4" />
+            </button>
+
+            {onLogout && (
+              <button
+                type="button"
+                onClick={onLogout}
+                title={authUser ? `Keluar (${authUser.email})` : "Keluar"}
+                className="flex h-8 w-8 items-center justify-center rounded-md text-secondary hover:bg-rose-500/15 hover:text-rose-400 transition"
               >
-                <div className="h-10 w-0.5 rounded-full bg-strong group-hover:bg-accent" />
-              </div>
+                <LogOut className="w-4 h-4" />
+              </button>
             )}
-          </React.Fragment>
-        ))}
-      </main>
+          </div>
+        </aside>
+
+        {/* Main Resizable Split Workspace */}
+        <main
+          ref={workspaceRowRef}
+          className={`flex flex-1 min-h-0 min-w-0 overflow-hidden ${
+            isResizingPanes ? "select-none cursor-col-resize" : ""
+          }`}
+        >
+          {visiblePaneOrder.map((paneId, idx) => {
+            const normalizedPct =
+              ((paneWidths[paneId] ?? 33) / visiblePaneTotalWidth) * 100;
+            const originalOrderIdx = paneOrder.indexOf(paneId);
+            return (
+              <React.Fragment key={paneId}>
+                <div
+                  style={{ width: `${normalizedPct}%` }}
+                  className="h-full min-h-0 min-w-0 overflow-hidden flex flex-col"
+                >
+                  {renderPaneById(paneId, originalOrderIdx)}
+                </div>
+
+                {idx < visiblePaneOrder.length - 1 && (
+                  <div
+                    onMouseDown={(e) => startPaneResize(originalOrderIdx, e)}
+                    title="Tarik kiri/kanan untuk mengatur lebar panel"
+                    className="group relative flex w-1.5 shrink-0 cursor-col-resize items-center justify-center bg-app border-x border-subtle hover:bg-accent/25 active:bg-accent/40 transition-colors"
+                  >
+                    <div className="h-10 w-0.5 rounded-full bg-strong group-hover:bg-accent" />
+                  </div>
+                )}
+              </React.Fragment>
+            );
+          })}
+        </main>
+      </div>
 
       <ProjectModal
         isOpen={isProjectModalOpen}

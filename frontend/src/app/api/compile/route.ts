@@ -15,6 +15,9 @@ import os from "os";
 import path from "path";
 import { promisify } from "util";
 
+export const runtime = "nodejs";
+export const maxDuration = 60;
+
 const execFileAsync = promisify(execFile);
 
 const ASSETS_DIR = path.join(process.cwd(), ".workspace_data", "assets");
