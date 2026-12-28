@@ -47,11 +47,24 @@ export default function AppShell() {
           };
           if (!cancelled && data.authenticated && data.user) {
             setUser(data.user);
-            // If URL has ?project=..., jump directly into that project
+            // Restore active project from URL ?project=... or fallback to last opened project in localStorage
             try {
               const params = new URLSearchParams(window.location.search);
-              const fromUrl = params.get("project");
-              if (fromUrl) setActiveProjectId(fromUrl);
+              const fromUrl = params.get("project")?.trim();
+              const fromStorage = window.localStorage
+                .getItem("citetrace_active_project_id")
+                ?.trim();
+              const restoredId =
+                fromUrl ||
+                (fromStorage && fromStorage !== "default" ? fromStorage : null);
+              if (restoredId) {
+                setActiveProjectId(restoredId);
+                if (!fromUrl) {
+                  const url = new URL(window.location.href);
+                  url.searchParams.set("project", restoredId);
+                  window.history.replaceState({}, "", url.toString());
+                }
+              }
             } catch {
               // Ignore
             }

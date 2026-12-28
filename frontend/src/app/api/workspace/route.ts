@@ -218,17 +218,35 @@ async function loadSupabaseProjectState(
     }
   }
 
-  const mainDocId = proj.main_document_file_id
+  const rawMainDocId = proj.main_document_file_id
     ? String(proj.main_document_file_id)
-    : latexFiles.find((f) => f.name.toLowerCase() === "main.tex")?.id ??
-      latexFiles.find((f) => f.kind === "tex")?.id ??
-      latexFiles[0]?.id ??
-      "file-main-tex";
+    : null;
+  const matchedMainDoc = rawMainDocId
+    ? latexFiles.find(
+        (f) =>
+          f.id === rawMainDocId ||
+          f.id === `${projectId}__${rawMainDocId}` ||
+          f.id.endsWith(`__${rawMainDocId}`)
+      )
+    : undefined;
+
+  const mainDocId =
+    matchedMainDoc?.id ??
+    latexFiles.find(
+      (f) => f.kind === "tex" && f.content && /\\documentclass\b/.test(f.content)
+    )?.id ??
+    latexFiles.find((f) => f.name.toLowerCase() === "main.tex")?.id ??
+    latexFiles.find((f) => f.kind === "tex")?.id ??
+    latexFiles[0]?.id ??
+    "file-main-tex";
 
   const openTabIds = latexFiles
     .filter((f) => f.kind === "tex" || f.kind === "bib")
-    .slice(0, 5)
+    .slice(0, 6)
     .map((f) => f.id);
+  if (mainDocId && latexFiles.some((f) => f.id === mainDocId) && !openTabIds.includes(mainDocId)) {
+    openTabIds.unshift(mainDocId);
+  }
 
   const projectName = String(proj.name || "Proyek Utama");
 
@@ -270,7 +288,13 @@ async function saveSupabaseProjectState(
       )
   );
 
-  // 1. Upsert project metadata
+  // 1. Upsert project metadata (namespace main_document_file_id consistently with project_files.id)
+  const dbMainDocId = body.mainDocumentFileId
+    ? body.mainDocumentFileId.includes("__")
+      ? body.mainDocumentFileId
+      : `${projectId}__${body.mainDocumentFileId}`
+    : null;
+
   await supabaseFetch("projects", {
     method: "POST",
     prefer: "resolution=merge-duplicates",
@@ -279,7 +303,7 @@ async function saveSupabaseProjectState(
       name: projectName,
       ...(isUuid ? { owner_id: ownerInfo!.userId } : {}),
       ...(ownerInfo?.ownerName ? { owner_name: ownerInfo.ownerName } : {}),
-      main_document_file_id: body.mainDocumentFileId ?? null,
+      main_document_file_id: dbMainDocId,
       updated_at: nowIso,
     },
   });
@@ -481,11 +505,16 @@ export async function GET(req: NextRequest) {
         : "default";
 
       let targetId = personalDefaultId;
+      let isExplicitlyAuthorized = false;
       if (requestedId) {
         const cleanReq = sanitizeProjectId(requestedId);
-        // Only allow opening requestedId if user owns it or joined via collaborator token
-        if (authorizedIds.has(cleanReq)) {
+        // Allow opening requestedId if user owns it (via authorizedIds or personal prefix) or joined via token
+        const ownsByPrefix = Boolean(
+          clientUserId && cleanReq.startsWith(`proj_${clientUserId}_`)
+        );
+        if (authorizedIds.has(cleanReq) || ownsByPrefix) {
           targetId = cleanReq;
+          isExplicitlyAuthorized = true;
         } else if (projects[0]?.id) {
           targetId = projects[0].id;
         }
@@ -493,9 +522,10 @@ export async function GET(req: NextRequest) {
         targetId = projects[0].id;
       }
 
-      const loaded = authorizedIds.has(targetId)
-        ? await loadSupabaseProjectState(targetId)
-        : null;
+      const loaded =
+        authorizedIds.has(targetId) || isExplicitlyAuthorized
+          ? await loadSupabaseProjectState(targetId)
+          : null;
       const currentUserRole = await getUserRoleForProject(
         targetId,
         clientUserId

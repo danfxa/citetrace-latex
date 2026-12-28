@@ -213,6 +213,10 @@ export default function WorkspaceLayout({
   onThemeChange,
 }: WorkspaceLayoutProps = {}) {
   const [isHydrated, setIsHydrated] = useState(false);
+  const [workspaceLoadError, setWorkspaceLoadError] = useState<string | null>(
+    null
+  );
+  const hasSuccessfulLoadRef = useRef(false);
   const [isSavingState, setIsSavingState] = useState(false);
   const isSwitchingProjectRef = useRef(false);
   const dirtyLatexFileIdsRef = useRef<Set<string>>(new Set());
@@ -439,8 +443,15 @@ export default function WorkspaceLayout({
       setProjectsList(projects);
       try {
         window.localStorage.setItem("citetrace_active_project_id", projId);
+        if (projId && projId !== "default") {
+          const url = new URL(window.location.href);
+          if (url.searchParams.get("project") !== projId) {
+            url.searchParams.set("project", projId);
+            window.history.replaceState({}, "", url.toString());
+          }
+        }
       } catch {
-        // Ignore storage errors
+        // Ignore storage / history errors
       }
       setCompiledPdfUrl(null);
       setCompiledFromFileName(null);
@@ -494,11 +505,110 @@ export default function WorkspaceLayout({
             })
             .catch(() => {});
         }
-        setOpenTabIds(st.openTabIds ?? []);
-        setActiveEditorFileId(st.activeEditorFileId ?? "");
-        setLastActiveTexId(st.lastActiveTexId ?? "");
-        setMainDocumentFileId(st.mainDocumentFileId ?? "file-main-tex");
-        setSelectedPdfId(st.selectedPdfId ?? null);
+        const loadedLatex = st.latexFiles ?? DEFAULT_LATEX_FILES;
+        const resolveFileId = (
+          candidateId?: string | null,
+          candidateName?: string | null
+        ): string | null => {
+          if (candidateId) {
+            const byExact = loadedLatex.find((f) => f.id === candidateId);
+            if (byExact) return byExact.id;
+            const byPrefixed = loadedLatex.find(
+              (f) =>
+                f.id === `${projId}__${candidateId}` ||
+                f.id.endsWith(`__${candidateId}`)
+            );
+            if (byPrefixed) return byPrefixed.id;
+          }
+          if (candidateName) {
+            const byName = loadedLatex.find(
+              (f) => f.name.toLowerCase() === candidateName.toLowerCase()
+            );
+            if (byName) return byName.id;
+          }
+          return null;
+        };
+
+        // Restore last active tab & open tabs for this specific project from localStorage
+        let savedSession: {
+          activeEditorFileId?: string;
+          activeEditorFileName?: string;
+          lastActiveTexId?: string;
+          lastActiveTexName?: string;
+          openTabIds?: string[];
+          selectedPdfId?: string | null;
+        } | null = null;
+        try {
+          const rawSess = window.localStorage.getItem(
+            `citetrace_editor_session_${projId}`
+          );
+          if (rawSess) savedSession = JSON.parse(rawSess);
+        } catch {
+          // Ignore storage errors
+        }
+
+        const resolvedMainId =
+          resolveFileId(st.mainDocumentFileId) ??
+          loadedLatex.find(
+            (f) =>
+              f.kind === "tex" &&
+              f.content &&
+              /\\documentclass\b/.test(f.content)
+          )?.id ??
+          loadedLatex.find((f) => f.kind === "tex")?.id ??
+          loadedLatex[0]?.id ??
+          "file-main-tex";
+
+        const resolvedActiveId =
+          resolveFileId(
+            savedSession?.activeEditorFileId,
+            savedSession?.activeEditorFileName
+          ) ??
+          resolveFileId(st.activeEditorFileId) ??
+          resolvedMainId;
+
+        const resolvedLastTexId =
+          resolveFileId(
+            savedSession?.lastActiveTexId,
+            savedSession?.lastActiveTexName
+          ) ??
+          resolveFileId(st.lastActiveTexId) ??
+          resolvedMainId;
+
+        const candidateTabs =
+          savedSession?.openTabIds && savedSession.openTabIds.length > 0
+            ? savedSession.openTabIds
+            : st.openTabIds ?? [];
+        const resolvedTabs = Array.from(
+          new Set(
+            candidateTabs
+              .map((tid) => resolveFileId(tid))
+              .filter((tid): tid is string => Boolean(tid))
+          )
+        );
+        if (resolvedActiveId && !resolvedTabs.includes(resolvedActiveId)) {
+          resolvedTabs.unshift(resolvedActiveId);
+        }
+        if (resolvedTabs.length === 0 && loadedLatex.length > 0) {
+          resolvedTabs.push(
+            ...loadedLatex
+              .filter((f) => f.kind === "tex" || f.kind === "bib")
+              .slice(0, 5)
+              .map((f) => f.id)
+          );
+        }
+
+        const resolvedSelectedPdfId =
+          savedSession?.selectedPdfId &&
+          loadedPdfs.some((p) => p.id === savedSession?.selectedPdfId)
+            ? savedSession.selectedPdfId
+            : st.selectedPdfId ?? loadedPdfs[0]?.id ?? null;
+
+        setOpenTabIds(resolvedTabs);
+        setActiveEditorFileId(resolvedActiveId);
+        setLastActiveTexId(resolvedLastTexId);
+        setMainDocumentFileId(resolvedMainId);
+        setSelectedPdfId(resolvedSelectedPdfId);
         if (st.theme && !themeOverride) setTheme(st.theme);
         if (st.paneOrder && st.paneOrder.length === 3) {
           setPaneOrder(st.paneOrder);
@@ -524,24 +634,26 @@ export default function WorkspaceLayout({
     []
   );
 
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
+  const loadWorkspaceInitial = useCallback(async () => {
+    setWorkspaceLoadError(null);
+    let targetProjectId: string | null = initialProjectId;
+    if (!targetProjectId) {
       try {
-        let targetProjectId: string | null = initialProjectId;
-        if (!targetProjectId) {
-          try {
-            const urlParams = new URLSearchParams(window.location.search);
-            targetProjectId =
-              urlParams.get("project") ||
-              window.localStorage.getItem("citetrace_active_project_id");
-          } catch {
-            // Ignore
-          }
-        }
-        const query = targetProjectId
-          ? `?projectId=${encodeURIComponent(targetProjectId)}`
-          : "";
+        const urlParams = new URLSearchParams(window.location.search);
+        targetProjectId =
+          urlParams.get("project") ||
+          window.localStorage.getItem("citetrace_active_project_id");
+      } catch {
+        // Ignore
+      }
+    }
+    const query = targetProjectId
+      ? `?projectId=${encodeURIComponent(targetProjectId)}`
+      : "";
+
+    let lastErr: string | null = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
         const res = await fetch(`/api/workspace${query}`, {
           cache: "no-store",
           headers: getWorkspaceHeaders(false),
@@ -555,27 +667,81 @@ export default function WorkspaceLayout({
             projects: ProjectSummary[];
             state: PersistedWorkspaceState | null;
           };
-          if (!cancelled) {
-            setCurrentUserRole(data.currentUserRole ?? "owner");
-            applyLoadedWorkspace(
-              data.projectId || targetProjectId || "default",
-              data.projectName || "Proyek Utama",
-              data.projects ?? [],
-              data.initialized ? data.state : null
-            );
-          }
+          hasSuccessfulLoadRef.current = true;
+          setCurrentUserRole(data.currentUserRole ?? "owner");
+          applyLoadedWorkspace(
+            data.projectId || targetProjectId || "default",
+            data.projectName || "Proyek Utama",
+            data.projects ?? [],
+            data.initialized ? data.state : null
+          );
+          return true;
         }
-      } catch {
-        // Fallback default
-      } finally {
-        if (!cancelled) setIsHydrated(true);
+        const errPayload = (await res.json().catch(() => ({}))) as {
+          error?: string;
+        };
+        lastErr =
+          errPayload.error || `Gagal memuat proyek (HTTP ${res.status}).`;
+      } catch (err) {
+        lastErr =
+          err instanceof Error
+            ? err.message
+            : "Gagal terhubung ke server workspace.";
       }
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 600));
+      }
+    }
+
+    // Never silently fall back to DEFAULT_LATEX_FILES (main.tex) and overwrite cloud data!
+    setWorkspaceLoadError(
+      lastErr || "Gagal memuat proyek. Silakan coba muat ulang."
+    );
+    return false;
+  }, [applyLoadedWorkspace, getWorkspaceHeaders, initialProjectId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      await loadWorkspaceInitial();
+      if (!cancelled) setIsHydrated(true);
     })();
 
     return () => {
       cancelled = true;
     };
-  }, [applyLoadedWorkspace, getWorkspaceHeaders, initialProjectId]);
+  }, [loadWorkspaceInitial]);
+
+  // Persist current project's active editor tab & open tabs locally so Refresh always returns to the exact file
+  useEffect(() => {
+    if (!isHydrated || !hasSuccessfulLoadRef.current || !activeProjectId) return;
+    if (activeProjectId === "default") return;
+    try {
+      const activeFileObj = latexFiles.find((f) => f.id === activeEditorFileId);
+      const lastTexObj = latexFiles.find((f) => f.id === lastActiveTexId);
+      window.localStorage.setItem(
+        `citetrace_editor_session_${activeProjectId}`,
+        JSON.stringify({
+          activeEditorFileId,
+          activeEditorFileName: activeFileObj?.name ?? null,
+          lastActiveTexId,
+          lastActiveTexName: lastTexObj?.name ?? null,
+          openTabIds,
+          selectedPdfId,
+        })
+      );
+    } catch {
+      // Ignore storage errors
+    }
+  }, [
+    isHydrated,
+    activeProjectId,
+    activeEditorFileId,
+    lastActiveTexId,
+    openTabIds,
+    selectedPdfId,
+    latexFiles,
+  ]);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -584,6 +750,8 @@ export default function WorkspaceLayout({
   useEffect(() => {
     if (
       !isHydrated ||
+      !hasSuccessfulLoadRef.current ||
+      workspaceLoadError ||
       isSwitchingProjectRef.current ||
       currentUserRole === "supervisor" ||
       currentUserRole === "viewer"
@@ -799,6 +967,8 @@ export default function WorkspaceLayout({
           projects: ProjectSummary[];
           state: PersistedWorkspaceState | null;
         };
+        hasSuccessfulLoadRef.current = true;
+        setWorkspaceLoadError(null);
         setCurrentUserRole(data.currentUserRole ?? "owner");
         applyLoadedWorkspace(
           data.projectId,
@@ -880,6 +1050,14 @@ export default function WorkspaceLayout({
       setActiveProjectId(newProjId);
       setActiveProjectName(newProjName);
       setProjectFolderPath(resolvedFolderPath);
+      try {
+        window.localStorage.setItem("citetrace_active_project_id", newProjId);
+        const url = new URL(window.location.href);
+        url.searchParams.set("project", newProjId);
+        window.history.replaceState({}, "", url.toString());
+      } catch {
+        // Ignore storage / history errors
+      }
       setLatexFiles(allFiles);
       setLatexFolders(allFolders);
       setReferencePdfs([]);
@@ -928,11 +1106,17 @@ export default function WorkspaceLayout({
         splitRatio,
       };
 
-      await fetch("/api/workspace", {
+      const saveRes = await fetch("/api/workspace", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+        headers: getWorkspaceHeaders(true),
+        body: JSON.stringify({ ...payload, ownerName: currentUserName }),
       });
+      if (saveRes.ok) {
+        const saved = (await saveRes.json()) as { projects?: ProjectSummary[] };
+        if (saved.projects) setProjectsList(saved.projects);
+      }
+      hasSuccessfulLoadRef.current = true;
+      setWorkspaceLoadError(null);
     } catch {
       alert("Terjadi kesalahan saat memuat folder proyek dari disk.");
     } finally {
@@ -973,6 +1157,7 @@ export default function WorkspaceLayout({
       openTabIds: [mainId, bibId],
       activeEditorFileId: mainId,
       lastActiveTexId: mainId,
+      mainDocumentFileId: mainId,
       selectedPdfId: null,
       theme,
       paneOrder,
@@ -3296,6 +3481,52 @@ export default function WorkspaceLayout({
         <p className="text-xs font-medium text-secondary">
           Memuat ruang kerja proyek...
         </p>
+      </div>
+    );
+  }
+
+  if (workspaceLoadError) {
+    return (
+      <div className="flex h-screen w-screen flex-col items-center justify-center bg-app text-main p-6">
+        <div className="max-w-md w-full rounded-2xl border border-subtle bg-panel p-6 text-center shadow-xl space-y-4">
+          <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl bg-rose-500/15 text-rose-500">
+            <RefreshCw className="w-5 h-5" />
+          </div>
+          <div>
+            <h2 className="text-sm font-bold text-main">
+              Gagal Memuat Proyek
+            </h2>
+            <p className="mt-1.5 text-xs text-secondary leading-relaxed">
+              {workspaceLoadError}
+            </p>
+            <p className="mt-1 text-[11px] text-muted">
+              Data proyek Anda aman di server dan tidak ditimpa.
+            </p>
+          </div>
+          <div className="flex items-center justify-center gap-2 pt-1">
+            {onBackToDashboard && (
+              <button
+                type="button"
+                onClick={onBackToDashboard}
+                className="rounded-lg border border-subtle bg-surface px-3.5 py-2 text-xs font-semibold text-main hover:bg-hover transition"
+              >
+                Kembali ke All projects
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={async () => {
+                setIsHydrated(false);
+                await loadWorkspaceInitial();
+                setIsHydrated(true);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#1f8a4c] hover:bg-[#19733f] px-4 py-2 text-xs font-semibold text-white transition"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Coba Muat Ulang</span>
+            </button>
+          </div>
+        </div>
       </div>
     );
   }
