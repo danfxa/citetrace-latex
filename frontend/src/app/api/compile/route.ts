@@ -349,6 +349,68 @@ async function compileWithCloudTexlive(
  * Compiles the active `.tex` editor tab along with all supporting `.tex`, `.bib`,
  * image (`.png`, `.jpg`, `.svg`, `.eps`), and figure `.pdf` assets in the project.
  */
+async function compileWithSelfHostedWorker(
+  workerUrl: string,
+  entryTexName: string,
+  texContent: string,
+  textAuxFiles: AuxiliaryProjectFile[],
+  binaryAssets: BinaryAssetBuffer[]
+): Promise<{ pdf: Buffer; engineUsed: string }> {
+  const endpoint = `${workerUrl.replace(/\/+$/, "")}/compile`;
+  const token = process.env.TEX_WORKER_TOKEN?.trim();
+
+  const serializedBinaries = await Promise.all(
+    binaryAssets.map(async (asset) => {
+      let base64 = asset.base64;
+      if (!base64 && asset.bytes) {
+        base64 = asset.bytes.toString("base64");
+      } else if (!base64 && asset.sourcePath) {
+        try {
+          const buf = await readFile(asset.sourcePath);
+          base64 = buf.toString("base64");
+        } catch {
+          return null;
+        }
+      }
+      if (!base64) return null;
+      return { name: asset.name, folder: asset.folder, base64 };
+    })
+  );
+
+  const res = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify({
+      activeFileName: entryTexName,
+      texContent,
+      textAuxFiles: textAuxFiles.map((f) => ({
+        name: f.name,
+        folder: f.folder,
+        content: f.content ?? "",
+      })),
+      binaryAssets: serializedBinaries.filter(Boolean),
+    }),
+    signal: AbortSignal.timeout(55_000),
+  });
+
+  if (!res.ok) {
+    const errPayload = (await res.json().catch(() => null)) as {
+      error?: string;
+    } | null;
+    throw new Error(
+      errPayload?.error ||
+        `Self-hosted TeX worker failed (HTTP ${res.status}).`
+    );
+  }
+
+  const pdf = Buffer.from(await res.arrayBuffer());
+  const engineUsed = res.headers.get("x-latex-engine") || "self-hosted-tex";
+  return { pdf, engineUsed };
+}
+
 export async function POST(req: NextRequest) {
   let buildDir: string | null = null;
   const startedAt = Date.now();
@@ -561,20 +623,33 @@ export async function POST(req: NextRequest) {
 
     for (const asset of binaryAssets) {
       const safeName = path.basename(asset.name);
-      if (!safeName || !asset.sourcePath) continue;
-      const src = asset.sourcePath;
-      writeTasks.push(linkOrCopyAsset(src, path.join(dir, safeName)));
-
+      if (!safeName) continue;
       const cleanFolder = asset.folder
         ?.replace(/[^a-zA-Z0-9_\- /]/g, "")
         .trim();
-      if (cleanFolder) {
-        const subDir = path.join(dir, cleanFolder);
-        writeTasks.push(
-          mkdir(subDir, { recursive: true }).then(() =>
-            linkOrCopyAsset(src, path.join(subDir, safeName))
-          )
-        );
+
+      if (asset.sourcePath) {
+        const src = asset.sourcePath;
+        writeTasks.push(linkOrCopyAsset(src, path.join(dir, safeName)));
+        if (cleanFolder) {
+          const subDir = path.join(dir, cleanFolder);
+          writeTasks.push(
+            mkdir(subDir, { recursive: true }).then(() =>
+              linkOrCopyAsset(src, path.join(subDir, safeName))
+            )
+          );
+        }
+      } else if (asset.bytes || asset.base64) {
+        const buf = asset.bytes ?? Buffer.from(asset.base64!, "base64");
+        writeTasks.push(writeFile(path.join(dir, safeName), buf));
+        if (cleanFolder) {
+          const subDir = path.join(dir, cleanFolder);
+          writeTasks.push(
+            mkdir(subDir, { recursive: true }).then(() =>
+              writeFile(path.join(subDir, safeName), buf)
+            )
+          );
+        }
       }
     }
 
@@ -608,8 +683,20 @@ export async function POST(req: NextRequest) {
     let compiledPdf: Buffer;
     let engineUsed = "pdflatex";
 
+    const texWorkerUrl = process.env.TEX_WORKER_URL?.trim();
     const pdflatexBin = await findExecutable(PDFLATEX_CANDIDATES);
-    if (pdflatexBin) {
+
+    if (texWorkerUrl) {
+      const workerResult = await compileWithSelfHostedWorker(
+        texWorkerUrl,
+        entryTexName,
+        texContent,
+        textAuxFiles,
+        binaryAssets
+      );
+      compiledPdf = workerResult.pdf;
+      engineUsed = workerResult.engineUsed;
+    } else if (pdflatexBin) {
       compiledPdf = await compileWithPdflatex(
         pdflatexBin,
         dir,

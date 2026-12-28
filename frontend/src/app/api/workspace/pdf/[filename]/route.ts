@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { access, readFile, rename, rm } from "fs/promises";
 import path from "path";
 import {
+  createSignedPdfDownloadUrl,
   deletePdfFromSupabaseStorage,
   downloadPdfFromSupabaseStorage,
   isSupabaseStorageEnabled,
@@ -27,9 +28,24 @@ export async function GET(
   const rawProjectId = req.nextUrl.searchParams.get("projectId") || "default";
   const projectId = rawProjectId.replace(/[^a-zA-Z0-9_-]/g, "") || "default";
 
-  // 1. Cloud Mode: stream directly from Supabase Storage
+  // 1. Cloud Mode: redirect to Supabase Signed Download URL (bypasses Vercel's 4.5 MB response cap up to 50 MB)
   if (isSupabaseStorageEnabled()) {
     try {
+      const signedUrl = await createSignedPdfDownloadUrl(
+        projectId,
+        safeName,
+        3600
+      );
+      if (signedUrl) {
+        return NextResponse.redirect(signedUrl, {
+          status: 302,
+          headers: {
+            "Cache-Control": "private, max-age=300",
+          },
+        });
+      }
+
+      // Fallback to direct stream if signed URL generation is unavailable
       const data = await downloadPdfFromSupabaseStorage(projectId, safeName);
       if (data) {
         return new NextResponse(new Uint8Array(data), {

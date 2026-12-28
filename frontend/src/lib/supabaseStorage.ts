@@ -181,6 +181,34 @@ export async function createSignedPdfUploadUrl(
   };
 }
 
+export async function createSignedPdfDownloadUrl(
+  projectId: string,
+  filename: string,
+  expiresInSeconds = 3600
+): Promise<string | null> {
+  const { baseUrl } = getStorageConfig();
+  const objectPath = buildObjectPath(projectId, filename);
+  const encodedPath = objectPath
+    .split("/")
+    .map((s) => encodeURIComponent(s))
+    .join("/");
+
+  const res = await storageFetch(`/object/sign/${PDF_BUCKET}/${encodedPath}`, {
+    method: "POST",
+    extraHeaders: { "Content-Type": "application/json" },
+    body: JSON.stringify({ expiresIn: expiresInSeconds }),
+  });
+  if (!res.ok) return null;
+
+  const data = (await res.json()) as { signedURL?: string; signedUrl?: string };
+  const rawSigned = data.signedURL || data.signedUrl;
+  if (!rawSigned) return null;
+
+  return rawSigned.startsWith("http")
+    ? rawSigned
+    : `${baseUrl}/storage/v1${rawSigned.startsWith("/") ? "" : "/"}${rawSigned}`;
+}
+
 export async function downloadPdfFromSupabaseStorage(
   projectId: string,
   filename: string

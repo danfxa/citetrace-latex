@@ -1,0 +1,61 @@
+# Self-Hosted Stack for CiteTrace LaTeX (100% sovereign, zero proprietary cloud required)
+# Start with: docker compose up --build
+services:
+  tex-worker:
+    build:
+      context: ./tex-worker
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      - PORT=4001
+      - MAX_CONCURRENT_JOBS=4
+      - COMPILE_TIMEOUT_MS=45000
+      - TEX_WORKER_TOKEN=${TEX_WORKER_TOKEN:-citetrace-local-worker-token}
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,noexec,nosuid
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
+    networks:
+      - citetrace-internal
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      tex-worker:
+        condition: service_healthy
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      - NODE_ENV=production
+      - NEXT_PUBLIC_APP_MODE=${NEXT_PUBLIC_APP_MODE:-local}
+      - AUTH_SECRET=${AUTH_SECRET:-change-this-to-a-64-char-random-secret}
+      - TEX_WORKER_URL=http://tex-worker:4001
+      - TEX_WORKER_TOKEN=${TEX_WORKER_TOKEN:-citetrace-local-worker-token}
+      # Optional cloud/AI integrations (leave empty for 100% offline/local BM25 mode)
+      - NEXT_PUBLIC_SUPABASE_URL=${NEXT_PUBLIC_SUPABASE_URL:-}
+      - NEXT_PUBLIC_SUPABASE_ANON_KEY=${NEXT_PUBLIC_SUPABASE_ANON_KEY:-}
+      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+    volumes:
+      - citetrace_workspace_data:/app/.workspace_data
+    networks:
+      - citetrace-internal
+      - default
+
+volumes:
+  citetrace_workspace_data:
+
+networks:
+  citetrace-internal:
+    internal: true
