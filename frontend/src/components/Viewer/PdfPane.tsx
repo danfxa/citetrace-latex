@@ -20,6 +20,7 @@ import {
   RefreshCw,
   Star,
   X,
+  Zap,
 } from "lucide-react";
 import {
   CitationVerifyResponse,
@@ -72,6 +73,9 @@ interface PdfPaneProps {
   onInsertParaphrase?: (latexText: string, citationKey: string) => void;
   isPresentationFile?: boolean;
   onOpenPresentationMode?: () => void;
+  fastCompileMode?: boolean;
+  onToggleFastCompileMode?: () => void;
+  lastCompileStats?: { ms: number; cached: boolean; fast: boolean } | null;
 }
 
 export default function PdfPane({
@@ -103,6 +107,9 @@ export default function PdfPane({
   onInsertParaphrase,
   isPresentationFile = false,
   onOpenPresentationMode,
+  fastCompileMode = false,
+  onToggleFastCompileMode,
+  lastCompileStats = null,
 }: PdfPaneProps) {
   const quickPdfInputRef = useRef<HTMLInputElement>(null);
   const splitContainerRef = useRef<HTMLDivElement>(null);
@@ -170,6 +177,32 @@ export default function PdfPane({
             >
               <Star className="w-2.5 h-2.5 fill-current text-amber-400" />
               <span className="font-mono">{mainDocumentFile.name}</span>
+            </span>
+          )}
+
+          {lastCompileStats && compiledPdfUrl && (
+            <span
+              title={
+                lastCompileStats.cached
+                  ? "Dimuat instan dari cache (tidak ada perubahan kode)"
+                  : lastCompileStats.fast
+                  ? "Mode Cepat (Draft) — gambar diganti kotak sementara"
+                  : "Kompilasi penuh dengan semua gambar & referensi"
+              }
+              className={`hidden md:inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-mono font-semibold shrink-0 ${
+                lastCompileStats.fast
+                  ? "bg-amber-500/15 text-amber-400 border border-amber-500/30"
+                  : lastCompileStats.cached
+                  ? "bg-sky-500/15 text-sky-400 border border-sky-500/30"
+                  : "bg-emerald-500/15 text-emerald-400 border border-emerald-500/30"
+              }`}
+            >
+              {lastCompileStats.fast && <Zap className="w-2.5 h-2.5" />}
+              <span>
+                {lastCompileStats.cached
+                  ? `Cache (${lastCompileStats.ms} ms)`
+                  : `${(lastCompileStats.ms / 1000).toFixed(1)} dtk`}
+              </span>
             </span>
           )}
         </div>
@@ -426,6 +459,29 @@ export default function PdfPane({
               </div>
             )}
           </div>
+
+          {/* Fast / Draft Compile Mode Toggle (3-5x faster while typing!) */}
+          {onToggleFastCompileMode && (
+            <button
+              type="button"
+              onClick={onToggleFastCompileMode}
+              title={
+                fastCompileMode
+                  ? "Mode Cepat AKTIF (gambar diganti kotak placeholder agar compile 3–5× lebih cepat). Klik untuk kembali ke render penuh."
+                  : "Aktifkan Mode Cepat (Draft): lewati render gambar & pass ekstra agar compile 3–5× lebih cepat saat mengetik"
+              }
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition shrink-0 ${
+                fastCompileMode
+                  ? "border-amber-400/60 bg-amber-500/20 text-amber-400 shadow-2xs"
+                  : "border-subtle bg-surface text-secondary hover:bg-hover hover:text-main"
+              }`}
+            >
+              <Zap
+                className={`w-3 h-3 ${fastCompileMode ? "fill-current" : ""}`}
+              />
+              <span className="hidden xl:inline">Fast</span>
+            </button>
+          )}
 
           {/* Logs / Errors Icon Badge (like Overleaf's red 5 badge next to Recompile) */}
           <button

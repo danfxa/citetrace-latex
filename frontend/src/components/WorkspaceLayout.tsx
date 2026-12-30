@@ -414,6 +414,13 @@ export default function WorkspaceLayout({
   const [compileError, setCompileError] = useState<string | null>(null);
   const [compileNotice, setCompileNotice] = useState<string | null>(null);
   const [isCompiling, setIsCompiling] = useState<boolean>(false);
+  const [fastCompileMode, setFastCompileMode] = useState<boolean>(false);
+  const [lastCompileStats, setLastCompileStats] = useState<{
+    ms: number;
+    cached: boolean;
+    fast: boolean;
+  } | null>(null);
+  const clientCompileCacheRef = useRef<Map<string, Blob>>(new Map());
   const [mainDocumentFileId, setMainDocumentFileId] =
     useState<string>("file-main-tex");
 
@@ -2856,12 +2863,65 @@ export default function WorkspaceLayout({
     });
   };
 
-  const executeCompile = async (target: ProjectFile) => {
+  const executeCompile = async (
+    target: ProjectFile,
+    fastModeOverride?: boolean
+  ) => {
+    const useFastMode =
+      typeof fastModeOverride === "boolean"
+        ? fastModeOverride
+        : fastCompileMode;
     const isCloudMode = process.env.NEXT_PUBLIC_APP_MODE === "cloud";
+    const t0 = performance.now();
+
+    // Instant client-side compile cache (0 ms, 0 network requests when code is unchanged!)
+    const cacheSig = [
+      activeProjectId,
+      target.id,
+      useFastMode ? "fast" : "full",
+      target.content ?? "",
+      ...latexFiles
+        .filter((f) => f.id !== target.id)
+        .map((f) =>
+          f.kind === "image" || f.kind === "asset-pdf"
+            ? `${f.folder ?? ""}/${f.name}:${f.sizeBytes ?? 0}`
+            : `${f.folder ?? ""}/${f.name}:${(f.content ?? "").length}:${(
+                f.content ?? ""
+              ).slice(0, 64)}:${(f.content ?? "").slice(-64)}`
+        )
+        .sort(),
+    ].join("\0");
+
+    const clientHit = clientCompileCacheRef.current.get(cacheSig);
+    if (clientHit) {
+      return {
+        ok: true as const,
+        pdfBlob: clientHit,
+        ms: Math.max(1, Math.round(performance.now() - t0)),
+        cached: true,
+        fast: useFastMode,
+      };
+    }
+
     let totalInlineBase64Chars = 0;
     // Stay strictly under Vercel's 4.5 MB serverless request body limit.
     // Already-saved assets in Supabase are hydrated server-side by /api/compile via projectId!
     const MAX_INLINE_BASE64_CHARS = 2_400_000;
+
+    // Pre-scan combined source text so browser never encodes/uploads unreferenced binary images
+    const combinedLower = [
+      target.content ?? "",
+      ...latexFiles
+        .filter(
+          (f) =>
+            f.id !== target.id &&
+            (f.kind === "tex" || f.kind === "sty") &&
+            f.content
+        )
+        .map((f) => f.content ?? ""),
+    ]
+      .join("\n")
+      .toLowerCase();
 
     const supportingFiles = await Promise.all(
       latexFiles
@@ -2872,7 +2932,21 @@ export default function WorkspaceLayout({
           const alreadyInCloud =
             isCloudMode && persistedAssetIdsRef.current.has(f.id);
 
-          if (isBinary && f.assetUrl && !f.localPath && !alreadyInCloud) {
+          const lowerName = f.name.toLowerCase();
+          const stem = lowerName.replace(/\.[^.]+$/, "");
+          const isReferenced =
+            !isBinary ||
+            combinedLower.includes(lowerName) ||
+            (stem.length >= 2 && combinedLower.includes(stem));
+
+          if (
+            isBinary &&
+            !useFastMode &&
+            isReferenced &&
+            f.assetUrl &&
+            !f.localPath &&
+            !alreadyInCloud
+          ) {
             if (f.assetUrl.startsWith("data:") && f.assetUrl.includes(",")) {
               const b64 = f.assetUrl.split(",")[1];
               if (
@@ -2930,6 +3004,7 @@ export default function WorkspaceLayout({
         activeFileName: target.name,
         texContent: target.content ?? "",
         projectFiles: supportingFiles,
+        fastMode: useFastMode,
       }),
     });
 
@@ -2944,11 +3019,29 @@ export default function WorkspaceLayout({
     }
 
     const pdfBlob = await res.blob();
-    return { ok: true as const, pdfBlob };
+    // Save to small client-side LRU cache (max 8 entries)
+    if (clientCompileCacheRef.current.size >= 8) {
+      const oldest = clientCompileCacheRef.current.keys().next().value;
+      if (oldest) clientCompileCacheRef.current.delete(oldest);
+    }
+    clientCompileCacheRef.current.set(cacheSig, pdfBlob);
+
+    const serverMs = Number(res.headers.get("x-compile-time-ms") || 0);
+    const serverCached = res.headers.get("x-compile-cache") === "HIT";
+    return {
+      ok: true as const,
+      pdfBlob,
+      ms: serverMs > 0 ? serverMs : Math.round(performance.now() - t0),
+      cached: serverCached,
+      fast: useFastMode,
+    };
   };
 
   // === Compile Tab Aktif / Dokumen Utama (Fallback Otomatis saat Error) ===
-  const handleCompile = async (forcedTarget?: ProjectFile) => {
+  const handleCompile = async (
+    forcedTarget?: ProjectFile,
+    fastModeOverride?: boolean
+  ) => {
     const targetToCompile = forcedTarget ?? compileTargetFile;
     if (!targetToCompile) {
       setCompileError("Tidak ada file .tex aktif untuk dikompilasi.");
@@ -2961,7 +3054,10 @@ export default function WorkspaceLayout({
 
     try {
       // 1. Coba kompilasi target awal
-      const firstAttempt = await executeCompile(targetToCompile);
+      const firstAttempt = await executeCompile(
+        targetToCompile,
+        fastModeOverride
+      );
 
       if (firstAttempt.ok && firstAttempt.pdfBlob) {
         const nextUrl = URL.createObjectURL(firstAttempt.pdfBlob);
@@ -2970,6 +3066,11 @@ export default function WorkspaceLayout({
           return nextUrl;
         });
         setCompiledFromFileName(targetToCompile.name);
+        setLastCompileStats({
+          ms: firstAttempt.ms,
+          cached: firstAttempt.cached,
+          fast: firstAttempt.fast,
+        });
         recordChangeLog({
           action: "compile",
           fileId: targetToCompile.id,
@@ -2987,7 +3088,7 @@ export default function WorkspaceLayout({
       const mainDoc = mainDocumentFile;
       if (mainDoc && mainDoc.id !== targetToCompile.id) {
         // Otomatis beralih mengompilasi Dokumen Utama (main document)
-        const mainAttempt = await executeCompile(mainDoc);
+        const mainAttempt = await executeCompile(mainDoc, fastModeOverride);
 
         if (mainAttempt.ok && mainAttempt.pdfBlob) {
           const nextUrl = URL.createObjectURL(mainAttempt.pdfBlob);
@@ -2996,6 +3097,11 @@ export default function WorkspaceLayout({
             return nextUrl;
           });
           setCompiledFromFileName(mainDoc.name);
+          setLastCompileStats({
+            ms: mainAttempt.ms,
+            cached: mainAttempt.cached,
+            fast: mainAttempt.fast,
+          });
           setCompileNotice(
             `Kompilasi '${targetToCompile.name}' mengalami error. Sistem otomatis beralih mengompilasi Dokumen Utama ('${mainDoc.name}') dan berhasil.`
           );
@@ -3316,6 +3422,9 @@ export default function WorkspaceLayout({
         verificationError={verificationError}
         isPresentationFile={isCurrentPresentation}
         onOpenPresentationMode={() => setIsPresentationModeOpen(true)}
+        fastCompileMode={fastCompileMode}
+        onToggleFastCompileMode={() => setFastCompileMode((v) => !v)}
+        lastCompileStats={lastCompileStats}
         onInsertParaphrase={(latexText, citedKey) => {
           // Ensure a .tex file is active before inserting into Monaco
           let targetTex =
@@ -3543,7 +3652,7 @@ export default function WorkspaceLayout({
         compileError={compileError}
         onRecompile={() => {
           const target = mainDocumentFile ?? compileTargetFile;
-          if (target) handleCompile(target);
+          if (target) handleCompile(target, false);
         }}
         currentUserId={getOrCreateClientUserId()}
         currentUserName={currentUserName}
@@ -4355,7 +4464,7 @@ export default function WorkspaceLayout({
         compileError={compileError}
         onRecompile={() => {
           const target = compileTargetFile ?? mainDocumentFile;
-          if (target) handleCompile(target);
+          if (target) handleCompile(target, false);
         }}
       />
 

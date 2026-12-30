@@ -40,11 +40,82 @@ const TECTONIC_CANDIDATES = [
 const executableCache = new Map<string, string | null>();
 
 // Small in-memory LRU cache for compiled PDFs keyed by content hash
-const COMPILE_CACHE_MAX = 12;
+const COMPILE_CACHE_MAX = 24;
 const compileResultCache = new Map<
   string,
   { pdf: Buffer; engineUsed: string }
 >();
+
+// Short-lived in-memory cache for Supabase binary assets per project (avoids re-fetching MBs on every compile)
+const ASSET_CACHE_TTL_MS = 5 * 60 * 1000;
+const ASSET_CACHE_MAX = 20;
+const supabaseAssetCache = new Map<
+  string,
+  { expiresAt: number; assets: BinaryAssetBuffer[] }
+>();
+
+function getCachedProjectAssets(projectId: string): BinaryAssetBuffer[] | null {
+  const hit = supabaseAssetCache.get(projectId);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    supabaseAssetCache.delete(projectId);
+    return null;
+  }
+  return hit.assets;
+}
+
+function setCachedProjectAssets(projectId: string, assets: BinaryAssetBuffer[]) {
+  if (supabaseAssetCache.size >= ASSET_CACHE_MAX) {
+    const oldest = supabaseAssetCache.keys().next().value;
+    if (oldest) supabaseAssetCache.delete(oldest);
+  }
+  supabaseAssetCache.set(projectId, {
+    expiresAt: Date.now() + ASSET_CACHE_TTL_MS,
+    assets,
+  });
+}
+
+function buildCombinedSourceLower(
+  texContent: string,
+  textAuxFiles: AuxiliaryProjectFile[]
+): string {
+  const parts = [texContent];
+  for (const f of textAuxFiles) {
+    const lowerName = f.name.toLowerCase();
+    if (
+      (lowerName.endsWith(".tex") ||
+        lowerName.endsWith(".sty") ||
+        lowerName.endsWith(".cls")) &&
+      f.content
+    ) {
+      parts.push(f.content);
+    }
+  }
+  return parts
+    .join("\n")
+    .replace(/(^|[^\\])%.*$/gm, "$1")
+    .toLowerCase();
+}
+
+function isBinaryAssetReferenced(
+  asset: BinaryAssetBuffer,
+  combinedLower: string
+): boolean {
+  const safeName = path.basename(asset.name).toLowerCase();
+  if (!safeName) return false;
+  if (combinedLower.includes(safeName)) return true;
+  const stem = safeName.replace(/\.[^.]+$/, "");
+  if (stem.length >= 2 && combinedLower.includes(stem)) return true;
+  return false;
+}
+
+function applyFastDraftTransform(texContent: string): string {
+  if (/\\PassOptionsToPackage\{[^}]*demo[^}]*\}\{graphicx\}/i.test(texContent)) {
+    return texContent;
+  }
+  // Inject demo option before \documentclass so graphicx renders instant boxes without decoding images
+  return `\\PassOptionsToPackage{demo}{graphicx}\n${texContent}`;
+}
 
 function getCachedCompile(key: string) {
   const hit = compileResultCache.get(key);
@@ -124,7 +195,8 @@ async function compileWithPdflatex(
   buildDir: string,
   entryTexName: string,
   texContent: string,
-  hasBib: boolean
+  hasBib: boolean,
+  fastMode = false
 ): Promise<Buffer> {
   const binDir = path.dirname(pdflatexBin);
   const entryStem = entryTexName.replace(/\.tex$/i, "");
@@ -147,6 +219,10 @@ async function compileWithPdflatex(
     timeout: 25000,
     maxBuffer: 10 * 1024 * 1024,
   });
+
+  if (fastMode) {
+    return readFile(path.join(buildDir, `${entryStem}.pdf`));
+  }
 
   let needsRerun = RERUN_PATTERN.test(pass1.stdout || "");
 
@@ -201,7 +277,8 @@ async function compileWithCloudTexlive(
   entryTexName: string,
   texContent: string,
   textAuxFiles: AuxiliaryProjectFile[],
-  binaryAssets: BinaryAssetBuffer[]
+  binaryAssets: BinaryAssetBuffer[],
+  combinedSourceLower: string
 ): Promise<Buffer> {
   const resources: Array<{
     main?: boolean;
@@ -211,6 +288,7 @@ async function compileWithCloudTexlive(
   }> = [{ main: true, path: entryTexName, content: texContent }];
 
   const addedPaths = new Set<string>([entryTexName]);
+  const hasGraphicsPath = /\\graphicspath\s*\{/.test(combinedSourceLower);
 
   // 1. Add text files (.tex, .bib, .sty, .cls)
   for (const aux of textAuxFiles) {
@@ -218,10 +296,6 @@ async function compileWithCloudTexlive(
     if (!safeAuxName) continue;
     const textVal = aux.content ?? "";
 
-    if (!addedPaths.has(safeAuxName)) {
-      addedPaths.add(safeAuxName);
-      resources.push({ path: safeAuxName, content: textVal });
-    }
     const cleanFolder = aux.folder?.replace(/[^a-zA-Z0-9_\- /]/g, "").trim();
     if (cleanFolder) {
       const relPath = `${cleanFolder}/${safeAuxName}`;
@@ -229,10 +303,23 @@ async function compileWithCloudTexlive(
         addedPaths.add(relPath);
         resources.push({ path: relPath, content: textVal });
       }
+      // Only duplicate at root if bare filename might be imported without folder
+      if (
+        !addedPaths.has(safeAuxName) &&
+        (safeAuxName.toLowerCase().endsWith(".bib") ||
+          safeAuxName.toLowerCase().endsWith(".sty") ||
+          safeAuxName.toLowerCase().endsWith(".cls"))
+      ) {
+        addedPaths.add(safeAuxName);
+        resources.push({ path: safeAuxName, content: textVal });
+      }
+    } else if (!addedPaths.has(safeAuxName)) {
+      addedPaths.add(safeAuxName);
+      resources.push({ path: safeAuxName, content: textVal });
     }
   }
 
-  // 2. Add binary image/PDF assets (Base64 encoded for TeXLive REST API)
+  // 2. Add binary image/PDF assets WITHOUT redundant 2x Base64 duplication
   for (const asset of binaryAssets) {
     const safeName = path.basename(asset.name);
     if (!safeName) continue;
@@ -250,17 +337,28 @@ async function compileWithCloudTexlive(
       base64Data = rawBytes.toString("base64");
     }
 
-    if (!addedPaths.has(safeName)) {
-      addedPaths.add(safeName);
-      resources.push({ path: safeName, file: base64Data });
-    }
     const cleanFolder = asset.folder?.replace(/[^a-zA-Z0-9_\- /]/g, "").trim();
     if (cleanFolder) {
       const relPath = `${cleanFolder}/${safeName}`;
+      const stem = safeName.toLowerCase().replace(/\.[^.]+$/, "");
+      const folderLower = cleanFolder.toLowerCase();
+      const referencedWithFolder =
+        combinedSourceLower.includes(`${folderLower}/${safeName.toLowerCase()}`) ||
+        (stem.length >= 2 &&
+          combinedSourceLower.includes(`${folderLower}/${stem}`));
+
       if (!addedPaths.has(relPath)) {
         addedPaths.add(relPath);
         resources.push({ path: relPath, file: base64Data });
       }
+      // Only send a second root copy if NOT referenced via folder path (and no \graphicspath)
+      if (!referencedWithFolder && !hasGraphicsPath && !addedPaths.has(safeName)) {
+        addedPaths.add(safeName);
+        resources.push({ path: safeName, file: base64Data });
+      }
+    } else if (!addedPaths.has(safeName)) {
+      addedPaths.add(safeName);
+      resources.push({ path: safeName, file: base64Data });
     }
   }
 
@@ -354,7 +452,8 @@ async function compileWithSelfHostedWorker(
   entryTexName: string,
   texContent: string,
   textAuxFiles: AuxiliaryProjectFile[],
-  binaryAssets: BinaryAssetBuffer[]
+  binaryAssets: BinaryAssetBuffer[],
+  options: { projectId?: string; fastMode?: boolean } = {}
 ): Promise<{ pdf: Buffer; engineUsed: string }> {
   const endpoint = `${workerUrl.replace(/\/+$/, "")}/compile`;
   const token = process.env.TEX_WORKER_TOKEN?.trim();
@@ -384,6 +483,8 @@ async function compileWithSelfHostedWorker(
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
     body: JSON.stringify({
+      projectId: options.projectId,
+      fastMode: Boolean(options.fastMode),
       activeFileName: entryTexName,
       texContent,
       textAuxFiles: textAuxFiles.map((f) => ({
@@ -422,12 +523,14 @@ export async function POST(req: NextRequest) {
       texContent,
       bibContent,
       projectFiles = [],
+      fastMode = false,
     } = (await req.json()) as {
       projectId?: string;
       activeFileName?: string;
       texContent?: string;
       bibContent?: string;
       projectFiles?: AuxiliaryProjectFile[];
+      fastMode?: boolean;
     };
 
     if (!texContent || !texContent.trim()) {
@@ -444,7 +547,7 @@ export async function POST(req: NextRequest) {
     const entryStem = entryTexName.replace(/\.tex$/i, "");
 
     const textAuxFiles: AuxiliaryProjectFile[] = [];
-    const binaryAssets: BinaryAssetBuffer[] = [];
+    const rawBinaryAssets: BinaryAssetBuffer[] = [];
 
     // Resolve binary asset paths (or direct base64 from browser in cloud mode)
     await Promise.all(
@@ -455,7 +558,7 @@ export async function POST(req: NextRequest) {
             ? pf.base64Content.split(",")[1]
             : pf.base64Content;
           if (cleanB64) {
-            binaryAssets.push({
+            rawBinaryAssets.push({
               name: pf.name,
               folder: pf.folder,
               base64: cleanB64,
@@ -465,7 +568,7 @@ export async function POST(req: NextRequest) {
         } else if (pf.localPath && isBinaryKind) {
           try {
             await access(pf.localPath, constants.R_OK);
-            binaryAssets.push({
+            rawBinaryAssets.push({
               name: pf.name,
               folder: pf.folder,
               sourcePath: pf.localPath,
@@ -478,7 +581,7 @@ export async function POST(req: NextRequest) {
           const candidatePath = path.join(ASSETS_DIR, safeStored);
           try {
             await access(candidatePath, constants.R_OK);
-            binaryAssets.push({
+            rawBinaryAssets.push({
               name: pf.name,
               folder: pf.folder,
               sourcePath: candidatePath,
@@ -493,51 +596,6 @@ export async function POST(req: NextRequest) {
       })
     );
 
-    // Server-side Supabase asset hydration: loads project images/PDF figures directly
-    // from Supabase so the browser never has to re-upload huge base64 payloads over Vercel's 4.5 MB limit.
-    if (projectId && isSupabaseEnabled()) {
-      try {
-        const cleanPid = projectId.replace(/[^a-zA-Z0-9_-]/g, "");
-        if (cleanPid) {
-          const existingBinaryKeys = new Set(
-            binaryAssets.map(
-              (a) => `${(a.folder ?? "").toLowerCase()}/${a.name.toLowerCase()}`
-            )
-          );
-          const dbAssets = (await supabaseFetch("project_files", {
-            query: `project_id=eq.${encodeURIComponent(cleanPid)}&kind=in.(image,asset-pdf)&select=name,folder,kind,storage_key&limit=200`,
-          })) as Array<{
-            name?: string;
-            folder?: string | null;
-            kind?: string;
-            storage_key?: string | null;
-          }>;
-
-          for (const row of dbAssets ?? []) {
-            if (!row.name || !row.storage_key) continue;
-            const folder = row.folder ?? undefined;
-            const key = `${(folder ?? "").toLowerCase()}/${row.name.toLowerCase()}`;
-            if (existingBinaryKeys.has(key)) continue;
-
-            if (row.storage_key.startsWith("data:") && row.storage_key.includes(",")) {
-              const cleanB64 = row.storage_key.split(",")[1];
-              if (cleanB64) {
-                existingBinaryKeys.add(key);
-                binaryAssets.push({
-                  name: row.name,
-                  folder,
-                  base64: cleanB64,
-                  bytes: Buffer.from(cleanB64, "base64"),
-                });
-              }
-            }
-          }
-        }
-      } catch {
-        // Non-fatal: proceed with any inline/disk assets already resolved
-      }
-    }
-
     if (
       bibContent &&
       bibContent.trim() &&
@@ -546,9 +604,95 @@ export async function POST(req: NextRequest) {
       textAuxFiles.push({ name: "references.bib", content: bibContent });
     }
 
+    const combinedSourceLower = buildCombinedSourceLower(
+      texContent,
+      textAuxFiles
+    );
+    const usesIncludePdf = /\\includepdf\b/.test(combinedSourceLower);
+    const needsBinaryHydration = !fastMode || usesIncludePdf;
+
+    // Server-side Supabase asset hydration with in-memory TTL cache (skipped completely in Fast Mode!)
+    if (needsBinaryHydration && projectId && isSupabaseEnabled()) {
+      try {
+        const cleanPid = projectId.replace(/[^a-zA-Z0-9_-]/g, "");
+        if (cleanPid) {
+          const existingBinaryKeys = new Set(
+            rawBinaryAssets.map(
+              (a) => `${(a.folder ?? "").toLowerCase()}/${a.name.toLowerCase()}`
+            )
+          );
+
+          let hydratedFromDb = getCachedProjectAssets(cleanPid);
+          if (!hydratedFromDb) {
+            const dbAssets = (await supabaseFetch("project_files", {
+              query: `project_id=eq.${encodeURIComponent(cleanPid)}&kind=in.(image,asset-pdf)&select=name,folder,kind,storage_key&limit=200`,
+            })) as Array<{
+              name?: string;
+              folder?: string | null;
+              kind?: string;
+              storage_key?: string | null;
+            }>;
+
+            hydratedFromDb = [];
+            for (const row of dbAssets ?? []) {
+              if (!row.name || !row.storage_key) continue;
+              if (
+                row.storage_key.startsWith("data:") &&
+                row.storage_key.includes(",")
+              ) {
+                const cleanB64 = row.storage_key.split(",")[1];
+                if (cleanB64) {
+                  hydratedFromDb.push({
+                    name: row.name,
+                    folder: row.folder ?? undefined,
+                    base64: cleanB64,
+                    bytes: Buffer.from(cleanB64, "base64"),
+                  });
+                }
+              }
+            }
+            setCachedProjectAssets(cleanPid, hydratedFromDb);
+          }
+
+          for (const asset of hydratedFromDb) {
+            const key = `${(asset.folder ?? "").toLowerCase()}/${asset.name.toLowerCase()}`;
+            if (existingBinaryKeys.has(key)) continue;
+            existingBinaryKeys.add(key);
+            rawBinaryAssets.push(asset);
+          }
+        }
+      } catch {
+        // Non-fatal: proceed with any inline/disk assets already resolved
+      }
+    }
+
+    // Filter to ONLY binary assets actually referenced by the active document
+    // (In Fast Mode, omit raster images completely since \PassOptionsToPackage{demo}{graphicx} handles them!)
+    const binaryAssets = fastMode
+      ? usesIncludePdf
+        ? rawBinaryAssets.filter(
+            (a) =>
+              a.name.toLowerCase().endsWith(".pdf") &&
+              isBinaryAssetReferenced(a, combinedSourceLower)
+          )
+        : []
+      : rawBinaryAssets.filter((a) =>
+          isBinaryAssetReferenced(a, combinedSourceLower)
+        );
+
+    const effectiveTexContent = fastMode
+      ? applyFastDraftTransform(texContent)
+      : texContent;
+
     // Compute deterministic build hash for instant cache hits on unchanged re-compiles
     const hasher = crypto.createHash("sha256");
-    hasher.update(entryTexName).update("\0").update(texContent).update("\0");
+    hasher
+      .update(fastMode ? "fast" : "full")
+      .update("\0")
+      .update(entryTexName)
+      .update("\0")
+      .update(effectiveTexContent)
+      .update("\0");
     for (const f of [...textAuxFiles].sort((a, b) => a.name.localeCompare(b.name))) {
       hasher
         .update(f.folder ?? "")
@@ -578,144 +722,158 @@ export async function POST(req: NextRequest) {
           "Content-Disposition": `inline; filename="${entryStem}.pdf"`,
           "X-Latex-Engine": cached.engineUsed,
           "X-Compiled-File": entryTexName,
+          "X-Compile-Mode": fastMode ? "fast" : "full",
           "X-Compile-Cache": "HIT",
+          "X-Sent-Assets": String(binaryAssets.length),
           "X-Compile-Time-Ms": String(Date.now() - startedAt),
         },
       });
     }
 
-    buildDir = await mkdtemp(path.join(os.tmpdir(), "citetrace-tex-"));
-    const dir = buildDir;
-
-    // Write supporting text files (.tex, .bib, .sty, .cls) in parallel
-    const writtenNames = new Set<string>([entryTexName]);
-    const writeTasks: Promise<unknown>[] = [
-      writeFile(path.join(dir, entryTexName), texContent, "utf-8"),
-    ];
-
-    for (const file of textAuxFiles) {
-      const safeName = path.basename(file.name);
-      if (!safeName || safeName === entryTexName) continue;
-      const content = file.content ?? "";
-      writtenNames.add(safeName);
-      writeTasks.push(writeFile(path.join(dir, safeName), content, "utf-8"));
-
-      const cleanFolder = file.folder?.replace(/[^a-zA-Z0-9_\- /]/g, "").trim();
-      if (cleanFolder) {
-        const subDir = path.join(dir, cleanFolder);
-        writeTasks.push(
-          mkdir(subDir, { recursive: true }).then(() =>
-            writeFile(path.join(subDir, safeName), content, "utf-8")
-          )
-        );
-      }
-    }
-
-    // Symlink binary image & figure PDF assets into buildDir (zero-copy, instant)
-    const linkOrCopyAsset = async (src: string, dest: string) => {
-      try {
-        await symlink(src, dest);
-      } catch {
-        const bytes = await readFile(src);
-        await writeFile(dest, bytes);
-      }
-    };
-
-    for (const asset of binaryAssets) {
-      const safeName = path.basename(asset.name);
-      if (!safeName) continue;
-      const cleanFolder = asset.folder
-        ?.replace(/[^a-zA-Z0-9_\- /]/g, "")
-        .trim();
-
-      if (asset.sourcePath) {
-        const src = asset.sourcePath;
-        writeTasks.push(linkOrCopyAsset(src, path.join(dir, safeName)));
-        if (cleanFolder) {
-          const subDir = path.join(dir, cleanFolder);
-          writeTasks.push(
-            mkdir(subDir, { recursive: true }).then(() =>
-              linkOrCopyAsset(src, path.join(subDir, safeName))
-            )
-          );
-        }
-      } else if (asset.bytes || asset.base64) {
-        const buf = asset.bytes ?? Buffer.from(asset.base64!, "base64");
-        writeTasks.push(writeFile(path.join(dir, safeName), buf));
-        if (cleanFolder) {
-          const subDir = path.join(dir, cleanFolder);
-          writeTasks.push(
-            mkdir(subDir, { recursive: true }).then(() =>
-              writeFile(path.join(subDir, safeName), buf)
-            )
-          );
-        }
-      }
-    }
-
-    const bibCandidates = textAuxFiles.filter((f) =>
-      f.name.toLowerCase().endsWith(".bib")
-    );
-    const hasBib = bibCandidates.length > 0;
-    const bibMatch = /\\bibliography\{([^}]+)\}/.exec(texContent);
-    if (bibMatch && bibCandidates.length > 0) {
-      for (const seg of bibMatch[1].split(",")) {
-        const trimmed = seg.trim();
-        if (!trimmed) continue;
-        const expectedBib = trimmed.endsWith(".bib")
-          ? trimmed
-          : `${trimmed}.bib`;
-        if (!writtenNames.has(expectedBib)) {
-          writtenNames.add(expectedBib);
-          writeTasks.push(
-            writeFile(
-              path.join(dir, expectedBib),
-              bibCandidates[0].content ?? "",
-              "utf-8"
-            )
-          );
-        }
-      }
-    }
-
-    await Promise.all(writeTasks);
+    const texWorkerUrl = process.env.TEX_WORKER_URL?.trim();
+    const pdflatexBin = texWorkerUrl
+      ? null
+      : await findExecutable(PDFLATEX_CANDIDATES);
+    const tectonicBin =
+      texWorkerUrl || pdflatexBin
+        ? null
+        : await findExecutable(TECTONIC_CANDIDATES);
 
     let compiledPdf: Buffer;
     let engineUsed = "pdflatex";
 
-    const texWorkerUrl = process.env.TEX_WORKER_URL?.trim();
-    const pdflatexBin = await findExecutable(PDFLATEX_CANDIDATES);
-
+    // Fast path: remote self-hosted worker or cloud TeX — skip unnecessary /tmp disk I/O completely!
     if (texWorkerUrl) {
       const workerResult = await compileWithSelfHostedWorker(
         texWorkerUrl,
         entryTexName,
-        texContent,
+        effectiveTexContent,
         textAuxFiles,
-        binaryAssets
+        binaryAssets,
+        { projectId, fastMode }
       );
       compiledPdf = workerResult.pdf;
       engineUsed = workerResult.engineUsed;
-    } else if (pdflatexBin) {
-      compiledPdf = await compileWithPdflatex(
-        pdflatexBin,
-        dir,
+    } else if (!pdflatexBin && !tectonicBin) {
+      engineUsed = "texlive-cloud";
+      compiledPdf = await compileWithCloudTexlive(
         entryTexName,
-        texContent,
-        hasBib
+        effectiveTexContent,
+        textAuxFiles,
+        binaryAssets,
+        combinedSourceLower
       );
     } else {
-      const tectonicBin = await findExecutable(TECTONIC_CANDIDATES);
-      if (tectonicBin) {
-        engineUsed = "tectonic";
-        compiledPdf = await compileWithTectonic(tectonicBin, dir, entryTexName);
-      } else {
-        engineUsed = "texlive-cloud";
-        compiledPdf = await compileWithCloudTexlive(
+      // Local disk compilation (pdflatex or tectonic)
+      buildDir = await mkdtemp(path.join(os.tmpdir(), "citetrace-tex-"));
+      const dir = buildDir;
+
+      const writtenNames = new Set<string>([entryTexName]);
+      const writeTasks: Promise<unknown>[] = [
+        writeFile(path.join(dir, entryTexName), effectiveTexContent, "utf-8"),
+      ];
+
+      for (const file of textAuxFiles) {
+        const safeName = path.basename(file.name);
+        if (!safeName || safeName === entryTexName) continue;
+        const content = file.content ?? "";
+        writtenNames.add(safeName);
+        writeTasks.push(writeFile(path.join(dir, safeName), content, "utf-8"));
+
+        const cleanFolder = file.folder?.replace(/[^a-zA-Z0-9_\- /]/g, "").trim();
+        if (cleanFolder) {
+          const subDir = path.join(dir, cleanFolder);
+          writeTasks.push(
+            mkdir(subDir, { recursive: true }).then(() =>
+              writeFile(path.join(subDir, safeName), content, "utf-8")
+            )
+          );
+        }
+      }
+
+      const linkOrCopyAsset = async (src: string, dest: string) => {
+        try {
+          await symlink(src, dest);
+        } catch {
+          const bytes = await readFile(src);
+          await writeFile(dest, bytes);
+        }
+      };
+
+      for (const asset of binaryAssets) {
+        const safeName = path.basename(asset.name);
+        if (!safeName) continue;
+        const cleanFolder = asset.folder
+          ?.replace(/[^a-zA-Z0-9_\- /]/g, "")
+          .trim();
+
+        if (asset.sourcePath) {
+          const src = asset.sourcePath;
+          writeTasks.push(linkOrCopyAsset(src, path.join(dir, safeName)));
+          if (cleanFolder) {
+            const subDir = path.join(dir, cleanFolder);
+            writeTasks.push(
+              mkdir(subDir, { recursive: true }).then(() =>
+                linkOrCopyAsset(src, path.join(subDir, safeName))
+              )
+            );
+          }
+        } else if (asset.bytes || asset.base64) {
+          const buf = asset.bytes ?? Buffer.from(asset.base64!, "base64");
+          writeTasks.push(writeFile(path.join(dir, safeName), buf));
+          if (cleanFolder) {
+            const subDir = path.join(dir, cleanFolder);
+            writeTasks.push(
+              mkdir(subDir, { recursive: true }).then(() =>
+                writeFile(path.join(subDir, safeName), buf)
+              )
+            );
+          }
+        }
+      }
+
+      const bibCandidates = textAuxFiles.filter((f) =>
+        f.name.toLowerCase().endsWith(".bib")
+      );
+      const hasBib = bibCandidates.length > 0;
+      const bibMatch = /\\bibliography\{([^}]+)\}/.exec(effectiveTexContent);
+      if (bibMatch && bibCandidates.length > 0) {
+        for (const seg of bibMatch[1].split(",")) {
+          const trimmed = seg.trim();
+          if (!trimmed) continue;
+          const expectedBib = trimmed.endsWith(".bib")
+            ? trimmed
+            : `${trimmed}.bib`;
+          if (!writtenNames.has(expectedBib)) {
+            writtenNames.add(expectedBib);
+            writeTasks.push(
+              writeFile(
+                path.join(dir, expectedBib),
+                bibCandidates[0].content ?? "",
+                "utf-8"
+              )
+            );
+          }
+        }
+      }
+
+      await Promise.all(writeTasks);
+
+      if (pdflatexBin) {
+        compiledPdf = await compileWithPdflatex(
+          pdflatexBin,
+          dir,
           entryTexName,
-          texContent,
-          textAuxFiles,
-          binaryAssets
+          effectiveTexContent,
+          hasBib,
+          fastMode
+        );
+      } else {
+        engineUsed = "tectonic";
+        compiledPdf = await compileWithTectonic(
+          tectonicBin!,
+          dir,
+          entryTexName
         );
       }
     }
@@ -729,7 +887,9 @@ export async function POST(req: NextRequest) {
         "Content-Disposition": `inline; filename="${entryStem}.pdf"`,
         "X-Latex-Engine": engineUsed,
         "X-Compiled-File": entryTexName,
+        "X-Compile-Mode": fastMode ? "fast" : "full",
         "X-Compile-Cache": "MISS",
+        "X-Sent-Assets": String(binaryAssets.length),
         "X-Compile-Time-Ms": String(Date.now() - startedAt),
       },
     });
