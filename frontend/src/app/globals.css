@@ -75,3 +75,359 @@ body {
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
+
+/* ============================================================================
+   Microsoft Word–Style Continuous Visual LaTeX Editor Paper
+   ============================================================================ */
+
+.word-paper {
+  font-family: Georgia, Cambria, "Times New Roman", Times, serif;
+  font-size: 15px;
+  line-height: 1.75;
+  color: #18202c;
+  outline: none;
+  word-wrap: break-word;
+  counter-reset: word-h1;
+}
+
+.word-paper h1.word-title {
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1.3;
+  text-align: center;
+  color: #0f172a;
+  margin: 0 0 8px 0;
+}
+
+.word-paper p.word-author {
+  font-size: 14px;
+  text-align: center;
+  color: #334155;
+  margin: 0 0 2px 0;
+}
+
+.word-paper p.word-date {
+  font-size: 13px;
+  text-align: center;
+  color: #64748b;
+  margin: 0 0 24px 0;
+  padding-bottom: 16px;
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.word-paper h2 {
+  font-size: 18.5px;
+  font-weight: 700;
+  color: #0f172a;
+  margin: 24px 0 8px 0;
+  line-height: 1.35;
+  counter-reset: word-h2;
+}
+
+.word-paper h2:not([data-starred="1"])::before {
+  counter-increment: word-h1;
+  content: counter(word-h1) "  ";
+  color: #334155;
+}
+
+.word-paper h3 {
+  font-size: 16px;
+  font-weight: 700;
+  color: #1e293b;
+  margin: 18px 0 6px 0;
+  line-height: 1.35;
+  counter-reset: word-h3;
+}
+
+.word-paper h3:not([data-starred="1"])::before {
+  counter-increment: word-h2;
+  content: counter(word-h1) "." counter(word-h2) "  ";
+  color: #475569;
+}
+
+.word-paper h4 {
+  font-size: 15px;
+  font-weight: 700;
+  font-style: italic;
+  color: #334155;
+  margin: 14px 0 4px 0;
+  line-height: 1.4;
+}
+
+.word-paper p {
+  margin: 0 0 11px 0;
+  text-align: justify;
+}
+
+.word-paper ul {
+  list-style-type: disc;
+  padding-left: 26px;
+  margin: 6px 0 12px 0;
+}
+
+.word-paper ol {
+  list-style-type: decimal;
+  padding-left: 26px;
+  margin: 6px 0 12px 0;
+}
+
+.word-paper li {
+  margin-bottom: 4px;
+}
+
+.word-paper code {
+  font-family: "JetBrains Mono", Menlo, Monaco, monospace;
+  font-size: 13px;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  border-radius: 4px;
+  padding: 1px 5px;
+  color: #0f172a;
+}
+
+.word-paper .word-abstract {
+  margin: 12px 24px 20px 24px;
+  padding: 12px 18px;
+  border-left: 3px solid #cbd5e1;
+  background: #f8fafc;
+  font-size: 14px;
+  border-radius: 0 8px 8px 0;
+}
+
+.word-paper .word-abstract::before {
+  content: "ABSTRAK";
+  display: block;
+  font-family: Inter, system-ui, sans-serif;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #64748b;
+  margin-bottom: 4px;
+}
+
+.word-paper .word-callout {
+  margin: 12px 0;
+  padding: 10px 16px;
+  border-left: 3px solid #1f8a4c;
+  background: #f0fdf4;
+  border-radius: 0 8px 8px 0;
+}
+
+.word-paper .word-math-inline {
+  display: inline-block;
+  padding: 0 3px;
+  margin: 0 1px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.word-paper .word-math-inline:hover {
+  background: #e0f2fe;
+  box-shadow: 0 0 0 1px #7dd3fc;
+}
+
+.word-paper .word-math-block {
+  position: relative;
+  margin: 14px 0;
+  padding: 10px 44px 10px 16px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  cursor: pointer;
+  overflow-x: auto;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.word-paper .word-math-block:hover {
+  border-color: #38bdf8;
+  background: #f0f9ff;
+}
+
+.word-paper .word-math-num {
+  position: absolute;
+  right: 14px;
+  top: 50%;
+  transform: translateY(-50%);
+  font-size: 13.5px;
+  color: #475569;
+}
+
+.word-paper .word-cite-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  margin: 0 2px;
+  border-radius: 4px;
+  background: #fef3c7;
+  border: 1px solid #fcd34d;
+  color: #92400e;
+  font-family: Inter, system-ui, sans-serif;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  vertical-align: baseline;
+  transition: background 0.15s ease;
+}
+
+.word-paper .word-cite-pill:hover {
+  background: #fde68a;
+}
+
+.word-paper .word-ref-pill {
+  font-weight: 600;
+  color: #0369a1;
+  padding: 0 2px;
+  border-radius: 3px;
+}
+
+.word-paper .word-link,
+.word-paper .word-url {
+  color: #0369a1;
+  text-decoration: underline;
+  text-decoration-color: rgba(3, 105, 161, 0.45);
+}
+
+.word-paper .word-footnote {
+  display: inline-block;
+  font-size: 11px;
+  vertical-align: super;
+  color: #0284c7;
+  font-weight: 700;
+  padding: 0 2px;
+}
+
+.word-paper .word-figure-box {
+  margin: 18px auto;
+  max-width: 560px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.word-paper .word-figure-frame {
+  border: 2px dashed #94a3b8;
+  border-radius: 10px;
+  background: #f8fafc;
+  min-height: 110px;
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.word-paper .word-figure-box:hover .word-figure-frame {
+  border-color: #1f8a4c;
+  background: #f0fdf4;
+}
+
+.word-paper .word-figure-badge {
+  font-family: Inter, system-ui, sans-serif;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #475569;
+  background: #e2e8f0;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.word-paper .word-figure-filename {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #0f172a;
+}
+
+.word-paper .word-figure-caption {
+  margin-top: 8px;
+  text-align: center;
+  font-size: 13px;
+  color: #334155;
+}
+
+.word-paper .word-muted-placeholder {
+  color: #94a3b8;
+  font-style: italic;
+}
+
+.word-paper .word-table-box {
+  margin: 18px 0;
+  padding: 12px 14px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #ffffff;
+  cursor: pointer;
+  overflow-x: auto;
+  transition: border-color 0.15s ease;
+}
+
+.word-paper .word-table-box:hover {
+  border-color: #1f8a4c;
+}
+
+.word-paper .word-table-caption {
+  text-align: center;
+  font-size: 13px;
+  color: #1e293b;
+  margin-bottom: 8px;
+}
+
+.word-paper .word-table-preview {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.word-paper .word-table-preview th {
+  border-top: 2px solid #0f172a;
+  border-bottom: 1px solid #334155;
+  padding: 5px 8px;
+  text-align: left;
+  font-weight: 700;
+  background: #f8fafc;
+}
+
+.word-paper .word-table-preview td {
+  border-bottom: 1px solid #e2e8f0;
+  padding: 5px 8px;
+}
+
+.word-paper .word-table-preview tbody tr:last-child td {
+  border-bottom: 2px solid #0f172a;
+}
+
+.word-paper .word-table-empty {
+  text-align: center;
+  padding: 14px;
+  font-size: 12.5px;
+  color: #64748b;
+  font-style: italic;
+}
+
+.word-paper .word-divider {
+  margin: 18px 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-family: Inter, system-ui, sans-serif;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #64748b;
+  user-select: none;
+}
+
+.word-paper .word-divider::before,
+.word-paper .word-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  border-top: 1px dashed #cbd5e1;
+}
+
+.word-paper .word-hidden-raw {
+  display: none !important;
+}
